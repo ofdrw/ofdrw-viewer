@@ -11,7 +11,7 @@ import type {
   Pattern,
   PageObject,
 } from '../../src/model/types';
-import type { FontFaceSet } from '../../src/font/types';
+import type { ResolvedFont } from '../../src/font/types';
 import type { PageResourceScope } from '../../src/resource/types';
 import type { PreparePageLoader } from '../../src/render/prepare';
 import { preparePage } from '../../src/render/prepare';
@@ -86,7 +86,7 @@ function scope(
 function loader(input: {
   templates?: PageModel[];
   annotations?: Annotation[];
-  fontFaces?: ReadonlyMap<string, FontFaceSet>;
+  fontFaces?: ReadonlyMap<string, ResolvedFont>;
 } = {}): PreparePageLoader {
   return {
     async loadFontFaces() {
@@ -482,7 +482,7 @@ describe('drawPage', () => {
     const bundle = await preparePage({
       page: model,
       resources: scope({ fonts: [font] }),
-      loader: loader({ fontFaces: new Map([['52', createFakeFaceSet(face)]]) }),
+      loader: loader({ fontFaces: new Map([['52', { ...createFakeFaceSet(face), encoding: 'unicode' as const }]]) }),
     });
     const renderer = new FakeRenderer();
     const warnings: string[] = [];
@@ -526,7 +526,7 @@ describe('drawPage', () => {
     const bundle = await preparePage({
       page: model,
       resources: scope({ fonts: [font] }),
-      loader: loader({ fontFaces: new Map([['1', createFakeFaceSet(face)]]) }),
+      loader: loader({ fontFaces: new Map([['1', { ...createFakeFaceSet(face), encoding: 'unicode' as const }]]) }),
     });
     const renderer = new FakeRenderer();
     drawPage(bundle, renderer, {} as never, { width: 794, height: 530, dpi: 96 });

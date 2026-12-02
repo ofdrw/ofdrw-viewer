@@ -13,6 +13,27 @@ import type { FontFace, FontFaceCreateOptions, Glyph } from './types';
 import { LruCache } from './glyph';
 import { normalizeFontBytes } from './pipeline';
 
+/** fontkit cmap format 4 子表；字段通常是 LazyArrayValue，读取后归一为数组。 */
+interface FontkitCmapFormat4 {
+  readonly endCode?: unknown;
+  readonly startCode?: unknown;
+  readonly idDelta?: unknown;
+  readonly idRangeOffset?: unknown;
+  readonly glyphIndexArray?: unknown;
+}
+
+/** fontkit cmap 子表描述。 */
+interface FontkitCmapSubtable {
+  readonly platformID: number;
+  readonly encodingID: number;
+  readonly table?: FontkitCmapFormat4;
+}
+
+/** fontkit cmap 表描述。 */
+interface FontkitCmapLike {
+  readonly tables?: readonly FontkitCmapSubtable[];
+}
+
 /** fontkit 字体面的最小结构；用于在运行时收窄集合/单字体。 */
 interface FontkitFaceLike {
   readonly familyName?: string | null;
@@ -20,7 +41,7 @@ interface FontkitFaceLike {
   readonly fullName?: string | null;
   readonly unitsPerEm: number;
   readonly numGlyphs: number;
-  readonly cmap?: unknown;
+  readonly cmap?: FontkitCmapLike;
   readonly 'OS/2'?: { readonly usWeightClass?: number };
   readonly head?: { readonly macStyle?: { readonly bold?: boolean; readonly italic?: boolean } };
   readonly post?: { readonly italicAngle?: number };
@@ -80,6 +101,118 @@ function safeRead<T>(read: () => T): T | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** 归一化后的 cmap format 4 子表。 */
+interface CmapFormat4 {
+  readonly endCode: readonly number[];
+  readonly startCode: readonly number[];
+  readonly idDelta: readonly number[];
+  readonly idRangeOffset: readonly number[];
+  readonly glyphIndexArray: readonly number[];
+}
+
+/**
+ * 把 fontkit 的 LazyArrayValue / 普通数组归一为数字数组。
+ *
+ * @param value 原始值。
+ * @returns 数字数组；无法读取时返回 null。
+ */
+function toNumberArray(value: unknown): number[] | null {
+  if (!value) return null;
+  if (Array.isArray(value)) return value.map(Number);
+  const lazy = value as {
+    readonly length?: unknown;
+    toArray?: () => unknown;
+    get?: (index: number) => unknown;
+  };
+  try {
+    if (typeof lazy.toArray === 'function') {
+      const result = lazy.toArray();
+      return Array.isArray(result) ? result.map(Number) : null;
+    }
+    if (typeof lazy.get === 'function' && typeof lazy.length === 'number') {
+      const result: number[] = [];
+      for (let index = 0; index < lazy.length; index += 1) result.push(Number(lazy.get(index)));
+      return result;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * 在 cmap format 4 子表中查找码点对应的字形 ID。
+ *
+ * @param table 归一化后的 format 4 子表。
+ * @param code Unicode 码点。
+ * @returns 字形 ID；未命中返回 0。
+ */
+function lookupFormat4(table: CmapFormat4, code: number): number {
+  const { endCode, startCode, idDelta, idRangeOffset, glyphIndexArray } = table;
+  const segmentCount = endCode.length;
+  for (let index = 0; index < segmentCount; index += 1) {
+    if (code < startCode[index]! || code > endCode[index]!) continue;
+    if (idRangeOffset[index] === 0) return (code + idDelta[index]!) & 0xffff;
+    const glyphIndex =
+      glyphIndexArray[
+        idRangeOffset[index]! / 2 + (code - startCode[index]!) - (segmentCount - index)
+      ] ?? 0;
+    return glyphIndex === 0 ? 0 : (glyphIndex + idDelta[index]!) & 0xffff;
+  }
+  return 0;
+}
+
+/**
+ * 构建符号字体 8 位编码 → 字形 ID 的映射。
+ *
+ * 优先查 `U+F000 + code`，再查原始字节；两者都来自字体自身的 (3,0) cmap。
+ *
+ * @param font fontkit 字体面。
+ * @returns 映射表；没有 (3,0) cmap 时返回 null。
+ */
+function buildSymbolGlyphMap(font: FontkitFaceLike): Map<number, number> | null {
+  const tables = safeRead(() => font.cmap?.tables);
+  if (!tables) return null;
+  const subtable = tables.find((item) => item.platformID === 3 && item.encodingID === 0);
+  if (!subtable) return null;
+  const raw = safeRead(() => subtable.table);
+  if (!raw) return null;
+  const endCode = toNumberArray(raw.endCode);
+  const startCode = toNumberArray(raw.startCode);
+  const idDelta = toNumberArray(raw.idDelta);
+  const idRangeOffset = toNumberArray(raw.idRangeOffset);
+  if (!endCode || !startCode || !idDelta || !idRangeOffset) return null;
+  const table: CmapFormat4 = {
+    endCode,
+    startCode,
+    idDelta,
+    idRangeOffset,
+    glyphIndexArray: toNumberArray(raw.glyphIndexArray) ?? [],
+  };
+  const map = new Map<number, number>();
+  for (let code = 0; code <= 0xff; code += 1) {
+    let glyphId = lookupFormat4(table, 0xf000 + code);
+    if (glyphId === 0) glyphId = lookupFormat4(table, code);
+    if (glyphId !== 0) map.set(code, glyphId);
+  }
+  return map;
+}
+
+/**
+ * 判断字体是否存在 Unicode cmap。
+ *
+ * @param font fontkit 字体面。
+ * @returns 存在 platform=0 或 platform=3 的 Unicode 子表时返回 true。
+ */
+function detectUnicodeCmap(font: FontkitFaceLike): boolean {
+  const tables = safeRead(() => font.cmap?.tables) ?? [];
+  return tables.some(
+    (table) =>
+      table.platformID === 0 ||
+      (table.platformID === 3 && (table.encodingID === 1 || table.encodingID === 10)),
+  );
 }
 
 /**
@@ -255,6 +388,8 @@ function wrapFontFace(
   const fullName = readName(font, 'fullName');
   const names = [family, postscriptName, fullName].filter((name): name is string => Boolean(name));
   const hasCmap = detectCmap(font);
+  const symbolGidMap = buildSymbolGlyphMap(font);
+  const unicodeCmap = detectUnicodeCmap(font);
   const rawUnitsPerEm = safeRead(() => font.unitsPerEm);
   const unitsPerEm =
     typeof rawUnitsPerEm === 'number' && rawUnitsPerEm > 0 ? rawUnitsPerEm : 1000;
@@ -286,6 +421,8 @@ function wrapFontFace(
     bold: options.bold === true || detectBold(font, names),
     italic: options.italic === true || detectItalic(font, names),
     explicitGlyphs,
+    hasSymbolCmap: symbolGidMap !== null,
+    hasUnicodeCmap: unicodeCmap,
     weightClass: safeRead(() => font['OS/2']?.usWeightClass),
     italicAngle: safeRead(() => font.post?.italicAngle),
     glyphForCodePoint(codePoint: number): Glyph | null {
@@ -304,6 +441,11 @@ function wrapFontFace(
     },
     glyph(glyphId: number): Glyph | null {
       return record.glyph(glyphId);
+    },
+    glyphForSymbolCode(code: number): Glyph | null {
+      if (!symbolGidMap || !Number.isInteger(code) || code < 0 || code > 0xff) return null;
+      const glyphId = symbolGidMap.get(code);
+      return glyphId ? record.glyph(glyphId) : null;
     },
   };
 

@@ -14,7 +14,7 @@ import type {
 } from '../../src/model/types';
 import type { PageResourceScope } from '../../src/resource/types';
 import type { DecodedImage } from '../../src/common/types';
-import type { FontFaceSet } from '../../src/font/types';
+import type { ResolvedFont } from '../../src/font/types';
 import type { PreparePageLoader } from '../../src/render/prepare';
 import { preparePage } from '../../src/render/prepare';
 import { drawPage } from '../../src/render/page';
@@ -110,7 +110,7 @@ function loader(input: {
   templates?: PageModel[];
   annotations?: Annotation[];
   images?: Record<string, DecodedImage>;
-  fonts?: Record<string, FontFaceSet>;
+  fonts?: Record<string, ResolvedFont>;
   onTemplate?: (ref: unknown) => void;
 } = {}): PreparePageLoader {
   return {
@@ -140,8 +140,8 @@ function loader(input: {
 }
 
 /** 构造字体占位。 */
-function fakeFaces(): FontFaceSet {
-  return { primary: {}, fallbacks: [] } as unknown as FontFaceSet;
+function fakeFaces(): ResolvedFont {
+  return { primary: {}, fallbacks: [], encoding: 'unicode' } as unknown as ResolvedFont;
 }
 
 describe('preparePage', () => {

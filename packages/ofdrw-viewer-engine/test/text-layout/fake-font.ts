@@ -21,11 +21,17 @@ export interface FakeGlyphSpec {
   path?: PathCommand[];
   /** 映射到的 Unicode 码点。 */
   codePoints?: number[];
+  /** 映射到的符号字体 8 位编码。 */
+  symbolCodes?: number[];
 }
 
 /** 假字体选项。 */
 export interface FakeFaceOptions {
   key?: string;
+  /** 是否声明存在 Symbol cmap；缺省由 symbolCodes 推断。 */
+  hasSymbolCmap?: boolean;
+  /** 是否存在 Unicode cmap；缺省 true。 */
+  hasUnicodeCmap?: boolean;
   family?: string;
   unitsPerEm?: number;
   hasCmap?: boolean;
@@ -60,9 +66,11 @@ export function createFakeFace(options: FakeFaceOptions): FakeFace {
   const unitsPerEm = options.unitsPerEm ?? 1000;
   const byGid = new Map<number, FakeGlyphSpec>();
   const byCodePoint = new Map<number, FakeGlyphSpec>();
+  const bySymbolCode = new Map<number, FakeGlyphSpec>();
   for (const spec of options.glyphs) {
     byGid.set(spec.gid, spec);
     for (const codePoint of spec.codePoints ?? []) byCodePoint.set(codePoint, spec);
+    for (const code of spec.symbolCodes ?? []) bySymbolCode.set(code, spec);
   }
   const calls: FakeFaceCalls = { glyphForCodePoint: 0, glyph: 0 };
   const key = options.key ?? `fake-${(fakeFaceCounter += 1)}`;
@@ -91,6 +99,8 @@ export function createFakeFace(options: FakeFaceOptions): FakeFace {
     bold: options.bold ?? false,
     italic: options.italic ?? false,
     explicitGlyphs: options.explicitGlyphs ?? true,
+    hasSymbolCmap: options.hasSymbolCmap ?? bySymbolCode.size > 0,
+    hasUnicodeCmap: options.hasUnicodeCmap ?? true,
     calls,
     glyphForCodePoint(codePoint: number): Glyph | null {
       calls.glyphForCodePoint += 1;
@@ -101,6 +111,10 @@ export function createFakeFace(options: FakeFaceOptions): FakeFace {
     glyph(glyphId: number): Glyph | null {
       calls.glyph += 1;
       const spec = byGid.get(glyphId);
+      return spec ? toGlyph(spec) : null;
+    },
+    glyphForSymbolCode(code: number): Glyph | null {
+      const spec = bySymbolCode.get(code);
       return spec ? toGlyph(spec) : null;
     },
   };

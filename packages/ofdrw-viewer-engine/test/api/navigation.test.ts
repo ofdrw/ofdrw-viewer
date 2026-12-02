@@ -299,7 +299,7 @@ describe('UI API：大纲/书签/文档属性', () => {
     }
   });
 
-  it('无 DocInfo 时 getMetadata 仍返回版本与页数；非法日期 warning 后省略', async () => {
+  it('无 DocInfo 时 getMetadata 仍返回版本与页数；日期按原文保留', async () => {
     const noInfoXml = buildXmlDocument({
       name: 'ofd:OFD',
       attrs: { 'xmlns:ofd': OFD_NS, DocType: 'ofd', Version: '1.4' },
@@ -352,8 +352,8 @@ describe('UI API：大纲/书签/文档属性', () => {
     try {
       const metadata = await badDate.getMetadata();
       expect(metadata.title).toBe('保留');
-      expect(metadata.creationDate).toBeUndefined();
-      expect(warnings.some((warning) => warning.code === 'W_METADATA_FIELD')).toBe(true);
+      expect(metadata.creationDate).toBe('not-a-date');
+      expect(warnings.some((warning) => warning.code === 'W_METADATA_FIELD')).toBe(false);
     } finally {
       await badDate.close();
     }

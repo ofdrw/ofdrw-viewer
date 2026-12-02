@@ -586,3 +586,37 @@ describe('文本层节点上限（t10）', () => {
     expect(layout.rows.flatMap((row) => row.spans)).toHaveLength(2);
   });
 });
+
+describe('行划分：同一 item 的后续 span 并入已创建行带', () => {
+  it('同一 item 的第二个 span 合并到当前行带时不越界', () => {
+    /** 构造最小 span；只使用行划分需要的字段。 */
+    const span = (itemIndex: number, top: number, charIndex?: number) => ({
+      kind: (charIndex === undefined ? 'item' : 'char') as 'item' | 'char',
+      text: 'x',
+      className: (charIndex === undefined ? 'ofd-text-item' : 'ofd-text-char') as
+        | 'ofd-text-item'
+        | 'ofd-text-char',
+      left: 10 + itemIndex * 20,
+      top,
+      width: 16,
+      height: 16,
+      fontSize: 16,
+      lineHeight: 16,
+      transform: 'matrix(1, 0, 0, 1, 0, 0)',
+      angle: 0,
+      itemIndex,
+      ...(charIndex === undefined ? {} : { charIndex }),
+    });
+    const specs = {
+      dpi: 96,
+      width: 200,
+      height: 200,
+      truncated: false,
+      spans: [span(0, 100), span(1, 100.5), span(1, 101, 0)],
+    };
+    // 修复前：第二个 span 合并到当前行带时把组号写成「下一个行带」，第三个 span 访问未创建的 bands[1] 抛错。
+    const layout = buildTextRowsFromSpecs(specs, makeContent([]));
+    expect(layout.rows).toHaveLength(1);
+    expect(layout.rows[0]!.spans).toHaveLength(3);
+  });
+});

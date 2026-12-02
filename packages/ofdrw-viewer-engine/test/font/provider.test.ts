@@ -497,3 +497,58 @@ describe('resolveGlyph 与替代字体', () => {
     library.dispose();
   });
 });
+
+describe('resolveGlyph 符号字体顶替保护', () => {
+  it('Symbol 缺失时不会用 Wingdings 的 PUA 字形顶替', () => {
+    const primary = createFakeFace({
+      family: 'Wingdings',
+      glyphs: [{ gid: 10, symbolCodes: [0x3d] }],
+    });
+    const fallback = createFakeFace({
+      family: 'DejaVu Sans',
+      glyphs: [{ gid: 20, codePoints: [0x3d] }],
+    });
+    const faces = { primary, fallbacks: [fallback] };
+    const resolved = resolveGlyph(0xf03d, undefined, faces, {
+      ...faces,
+      encoding: 'unicode',
+    });
+    // 缺字体时宁可缺字，也不拿其它符号字体的私用区字形冒充。
+    expect(resolved).toBeNull();
+  });
+
+  it('声明的 Symbol 字体存在时按字体自身符号 cmap 取字形', () => {
+    const primary = createFakeFace({
+      family: 'Symbol',
+      glyphs: [{ gid: 30, symbolCodes: [0x3d] }],
+    });
+    const resolved = resolveGlyph(0xf03d, undefined, { primary, fallbacks: [] }, {
+      primary,
+      fallbacks: [],
+      encoding: 'symbol',
+      symbolFace: primary,
+    });
+    if (!resolved?.glyph) throw new Error('期望命中原 Symbol 字体');
+    expect(resolved.face).toBe(primary);
+    expect(resolved.glyph.id).toBe(30);
+  });
+});
+
+describe('resolveGlyph 内嵌符号字体', () => {
+  it('内嵌字体即使被子集化改名也按声明字体信任其符号 cmap', () => {
+    const primary = createFakeFace({
+      key: 'embedded:symbol-subset',
+      family: 'ABCDEF+SymbolSubset',
+      glyphs: [{ gid: 40, symbolCodes: [0x3d] }],
+    });
+    const resolved = resolveGlyph(0xf03d, undefined, { primary, fallbacks: [] }, {
+      primary,
+      fallbacks: [],
+      encoding: 'symbol',
+      symbolFace: primary,
+    });
+    if (!resolved?.glyph) throw new Error('期望内嵌子集字体命中');
+    expect(resolved.face).toBe(primary);
+    expect(resolved.glyph.id).toBe(40);
+  });
+});

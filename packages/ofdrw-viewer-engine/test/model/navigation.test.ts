@@ -225,7 +225,7 @@ describe('Document.xml 大纲/书签解码', () => {
 });
 
 describe('OFD.xml DocInfo 解码', () => {
-  it('解析全字段、Keywords 与 CustomData；非法日期 warning 跳过', () => {
+  it('解析全字段、Keywords 与 CustomData；日期按原文保留', () => {
     const warnings: Array<{ code: string }> = [];
     const root = node('OFD', { Version: '1.2' }, [
       node('DocBody', {}, [
@@ -264,6 +264,7 @@ describe('OFD.xml DocInfo 解码', () => {
       subject: '主题',
       abstract: '摘要',
       creationDate: '2020-04-25',
+      modDate: '2020-13-01',
       creator: '生成器',
       creatorVersion: '1.2.3',
       keywords: ['alpha', 'beta', 'gamma'],
@@ -271,7 +272,7 @@ describe('OFD.xml DocInfo 解码', () => {
     });
     expect(info.docInfos[1]?.title).toBe('第二文档');
     expect(info.docInfos[2]).toBeUndefined();
-    expect(warnings.filter((warning) => warning.code === 'W_METADATA_FIELD')).toHaveLength(2);
+    expect(warnings.filter((warning) => warning.code === 'W_METADATA_FIELD')).toHaveLength(1);
   });
 
   it('无 DocInfo 或无 DocRoot 时保持数组对齐，不抛错', () => {

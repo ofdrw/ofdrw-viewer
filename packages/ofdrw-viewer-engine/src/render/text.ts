@@ -10,7 +10,7 @@ import { multiplyMatrix } from '../common/matrix';
 import type { TextCode, TextObject } from '../model/types';
 import type { ResolvedStyle } from '../style/types';
 import type { Renderer } from '../renderer/types';
-import type { FontFace, FontFaceSet, Glyph } from '../font/types';
+import type { FontFace, FontFaceSet, Glyph, ResolvedFont } from '../font/types';
 import { GlyphOutlineCache, transformPathCommands } from '../font/glyph';
 import { resolveGlyph } from '../font/provider';
 import type { PaintBinder } from './paint';
@@ -86,6 +86,8 @@ export interface TextLayoutOptions {
   objectId?: string;
   /** 字形轮廓缓存；缺省使用模块级 20,000 条缓存。 */
   outlineCache?: GlyphOutlineCache;
+  /** 解析后的字体（含编码语义）；缺省按纯 Unicode 处理。 */
+  font?: ResolvedFont;
 }
 
 /** 文字绘制上下文。 */
@@ -94,6 +96,8 @@ export interface TextDrawContext {
   binder: PaintBinder;
   /** 主字体与回退链。 */
   faces: FontFaceSet;
+  /** 解析后的字体（含编码语义）；缺省按纯 Unicode 处理。 */
+  font?: ResolvedFont;
   /** warning 回调；缺字使用 `W_GLYPH_MISSING`。 */
   onWarning?: (code: string, message: string, objectId?: string) => void;
 }
@@ -302,7 +306,7 @@ function buildGlyphRun(
   state: WarningState,
   options: TextLayoutOptions,
 ): BuiltRunResult {
-  const resolved = resolveGlyph(codePoint, explicitGlyphId, faces);
+  const resolved = resolveGlyph(codePoint, explicitGlyphId, faces, options.font);
   if (!resolved) {
     warnOnce(
       options,
@@ -912,6 +916,7 @@ export function drawTextObject(
     onWarning: context.onWarning,
     objectId: object.id,
     outlineCache: options.outlineCache,
+    font: context.font,
   });
   if (!layout.units.some((unit) => unit.placements.length > 0)) return;
 

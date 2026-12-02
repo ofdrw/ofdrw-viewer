@@ -1558,8 +1558,7 @@ export class H5Canvas2DRenderer implements Renderer {
     }
 
     // 用户空间线宽：hairline 与 applyStrokeStyle 一致，按 CTM 换算成 1 像素。
-    const deviceScale = matrixScale(state.ctm);
-    const lineWidth = style.lineWidth > 0 ? style.lineWidth : 1 / deviceScale;
+    const lineWidth = strokeLineWidth(style.lineWidth, state.ctm);
     // 斜接拐角最多伸出 min(miterLimit, 1/sin(θ/2)) 倍线宽；取上限 32 覆盖极端形状。
     const miterLimit =
       Number.isFinite(style.miterLimit) && style.miterLimit > 0 ? style.miterLimit : 10;
@@ -1903,9 +1902,7 @@ function applyStrokeStyle(
   style: DrawStyle,
   ctm: Matrix,
 ): void {
-  const determinant = Math.abs(ctm[0] * ctm[3] - ctm[1] * ctm[2]);
-  const deviceScale = Math.sqrt(Number.isFinite(determinant) ? determinant : 1);
-  context.lineWidth = style.lineWidth > 0 ? style.lineWidth : deviceScale > 0 ? 1 / deviceScale : 1;
+  context.lineWidth = strokeLineWidth(style.lineWidth, ctm);
   context.lineCap =
     style.lineCap === 'Round' ? 'round' : style.lineCap === 'Square' ? 'square' : 'butt';
   context.lineJoin =
@@ -2097,6 +2094,22 @@ function fillRadialOnLayer(
   imageData.data.set(raster.data);
   layer.setTransform(1, 0, 0, 1, 0, 0);
   layer.putImageData(imageData, 0, 0);
+}
+
+/**
+ * 计算当前变换下的描边线宽。
+ *
+ * 正数但设备空间不足 1 像素的线宽按 hairline 处理，与 `LineWidth=0` 一致，
+ * 避免极细线在导出图片中退化成几乎不可见的亚像素覆盖。
+ *
+ * @param lineWidth 对象空间线宽，mm；0 表示 hairline。
+ * @param ctm 当前变换（用户空间 → 设备像素）。
+ * @returns 用户空间线宽，mm。
+ */
+function strokeLineWidth(lineWidth: number, ctm: Matrix): number {
+  const deviceScale = matrixScale(ctm);
+  if (lineWidth > 0 && lineWidth * deviceScale >= 1) return lineWidth;
+  return deviceScale > 0 ? 1 / deviceScale : 1;
 }
 
 /**

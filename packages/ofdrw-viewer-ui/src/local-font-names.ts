@@ -10,7 +10,8 @@
  *
  * 1. 别名表（内置别名组 + `fonts.aliases`）：命中后取同组内可用的 PostScript 写法；
  * 2. 内置常见字体表：给出真实 PostScript 名与变体后缀（`SimSun-Bold` 等）；
- * 3. 文档原始名：部分文档直接写 PostScript 名（`SimSun`），原样保留在最后。
+ * 3. 兼容变体：去分隔符、`-Regular`、`MT`、`PSMT`；
+ * 4. 文档原始名：部分文档直接写 PostScript 名（`SimSun`），原样保留在最后。
  *
  * 大小写原则：**不推断大小写**。PostScript 名的大小写无法由名称内容推导
  * （`simsun` → `SimSun` 而非 `Simsun`），因此只采用内置表给出的真实写法，或本身
@@ -217,6 +218,38 @@ function stripStyleWords(name: string): string {
 }
 
 /**
+ * 为内置表外的字体生成常见 PostScript 命名变体。
+ *
+ * Windows 字体常见「声明名 ≠ PostScript 面名」：`Wingdings` 的面名是
+ * `Wingdings-Regular`，`Symbol` 是 `SymbolMT`。所有字体按以下顺序补兼容候选：
+ * 去分隔符 → `-Regular` → `MT` → `PSMT`，最多取三个，避免占满候选配额。
+ *
+ * @param declared 文档声明的字体名（FontName / FamilyName 去重后）。
+ * @returns 兼容候选名，按优先级排列；可能为空。
+ */
+function compatibilityCandidates(declared: readonly string[]): readonly string[] {
+  const variants: string[] = [];
+  for (const name of declared) {
+    // 全小写名无法推断真实 PostScript 大小写，不生成变体（与原始名保留规则一致）。
+    if (!/[A-Z]/.test(name)) continue;
+    const compact = name.replace(/[\s\-_,.]+/g, '');
+    if (!compact) continue;
+    // 已带风格/格式后缀的名称不再追加，避免 `Foo-Regular-Regular` 这类无效候选。
+    const hasSuffix = /(?:-?(?:regular|bold|italic|light|medium|black|thin)|MT|PSMT)$/i.test(
+      compact,
+    );
+    if (hasSuffix) continue;
+    // 原样名由调用方的「原始名」步骤保证，这里只补命名差异。
+    for (const candidate of [compact, `${compact}-Regular`, `${compact}MT`, `${compact}PSMT`]) {
+      if (candidate !== name && !declared.includes(candidate) && !variants.includes(candidate)) {
+        variants.push(candidate);
+      }
+    }
+  }
+  return variants;
+}
+
+/**
  * 在内置常见字体表中匹配声明名的基础 PostScript 名。
  *
  * 先做归一化后的**精确匹配**（避免「华文中宋」被「宋体」抢先命中），再退到**包含匹配**
@@ -259,8 +292,9 @@ function postscriptNameOf(member: string): string | undefined {
 /**
  * 把文档字体声明展开为候选 PostScript 名列表。
  *
- * 展开顺序固定（设计 §3.3）：变体后缀 → 基础名 → 文档原始名。候选名总数上限 6 个，
- * 并为原始名保留至少一个位置，避免文档原样写的 PostScript 名被变体候选挤掉。
+ * 展开顺序固定（设计 §3.3）：变体后缀 → 基础名 → 别名表 → 兼容变体 → 文档原始名。
+ * 候选名总数上限 6 个，并为原始名保留至少一个位置，避免文档原样写的 PostScript 名被
+ * 变体候选挤掉。
  *
  * @param input 文档声明的字体名与字体属性；`familyName` 参与匹配但不单独产生候选。
  * @param aliases 别名表（调用方应传入 `composeFontAliases()` 的结果：内置组 + 宿主组）。
@@ -296,7 +330,7 @@ export function expandLocalFontCandidates(
     if (input.italic) stems.push('italic');
   }
 
-  // 展开顺序（设计 §3.3）：变体后缀 → 基础名 → 原始名。
+  // 展开顺序（设计 §3.3）：变体后缀 → 基础名 → 别名 → 兼容变体 → 原始名。
   // 别名表只负责把声明归一化到可查询写法，因此其产出排在基础名之后，避免别名组里的
   // 其它基础名（`STSong`、`NSimSun`）挤掉更精确的变体候选。
   const base = matchCommonBase(declared.map((name) => stripStyleWords(name)));
@@ -360,18 +394,27 @@ export function expandLocalFontCandidates(
     }
   }
 
-  // 4. 文档原始名：原样保留（含空格也不改写），文档直接写 PostScript 面名时才能命中。
-  //    跳过规则：仅当它与已有候选「归一化后相同且大小写仅有大小写差异」时跳过，
-  //    使 `simsun` 与 `SimSun` 得到相同候选集（不为同一面重复提交大小写变体）；
-  //    而 `SimHei-bold` 与 `SimHei` 虽然归一化后不同（含连字符与词干），必须双双保留。
-  for (const name of declared) {
-    const key = normalizeLocalFontName(name);
-    const duplicated = key !== '' && names.some((existing) => normalizeLocalFontName(existing) === key);
-    if (duplicated && !names.includes(name)) {
-      // 已有同归一化名的候选，且原始名本身是纯大小写变体（无额外分隔符/词干）→ 跳过。
-      const hasExtraParts = /[^A-Za-z0-9]/.test(name.replace(/^[\w.-]+$/, '')) || isStyledName(name);
-      if (!hasExtraParts) continue;
+  // 4. 兼容变体：在已知写法与别名之后，用剩余槽位补常见 PostScript 命名差异
+  //    （`Arial` → `ArialMT`、`Wingdings` → `Wingdings-Regular` 等）。
+  //    已命中内置表的字体同样参与，避免表内 PostScript 名与系统实际面名不一致时漏查。
+  let compatibilityCount = 0;
+  for (const name of compatibilityCandidates(base ? [...declared, base] : declared)) {
+    if (
+      compatibilityCount >= 3 ||
+      names.length >= MAX_CANDIDATES_PER_DECLARATION - RESERVED_FOR_ORIGINAL
+    ) {
+      break;
     }
+    const before = names.length;
+    push(name, false);
+    if (names.length > before) compatibilityCount += 1;
+  }
+
+  // 5. 文档原始名：原样保留（含空格/连字符也不改写），文档直接写 PostScript 面名时才能命中。
+  //    仅跳过与已有候选大小写同形的名字，避免为同一面重复提交大小写变体；
+  //    空格/连字符差异会改变查询键，必须保留。
+  for (const name of declared) {
+    if (names.some((existing) => existing.toLowerCase() === name.toLowerCase())) continue;
     push(name, false, true);
   }
 
@@ -381,14 +424,4 @@ export function expandLocalFontCandidates(
     ...(base ? { base } : {}),
   };
 
-}
-
-/**
- * 判断名称是否带变体词（用于区分 `SimSun` 与 `SimHei-bold` 这类原始名）。
- *
- * @param name 原始声明名。
- * @returns 含粗体/斜体等变体词时返回 true。
- */
-function isStyledName(name: string): boolean {
-  return styleWordsOf(name).length > 0;
 }

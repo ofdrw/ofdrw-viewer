@@ -410,8 +410,8 @@ export function collectTextPageMm(
     info: LayerContext,
     blockId: string | undefined,
   ): void {
-    const faces = prepared.fonts.get(object.font);
-    if (!faces) {
+    const resolved = prepared.fonts.get(object.font);
+    if (!resolved) {
       warn('W_FONT_MISSING', `字体资源 ${object.font} 未加载，已跳过文本项`, object.id);
       return;
     }
@@ -447,12 +447,13 @@ export function collectTextPageMm(
       multiplyMatrix(matrix, translateMatrix(IDENTITY_MATRIX, boundary.x, boundary.y)),
       object.ctm ?? IDENTITY_MATRIX,
     );
-    const layout = layoutText(object, faces, {
+    const layout = layoutText(object, resolved, {
       ...(options.onWarning ? { onWarning: options.onWarning } : {}),
       ...(object.id !== undefined ? { objectId: object.id } : {}),
+      font: resolved,
     });
-    const chars = buildChars(object, layout, itemMatrix, faces);
-    const font = fontInfo(object.font, faces);
+    const chars = buildChars(object, layout, itemMatrix, resolved);
+    const fontData = fontInfo(object.font, resolved);
     // origin 取第一个真正有 placement 的字符；全缺字时取第一个字符/对象起点。
     const positioned = chars.find((char) => char.glyphId !== undefined);
     const first = chars[0];
@@ -480,7 +481,7 @@ export function collectTextPageMm(
       alpha: object.alpha / 255,
       // CR/LF 是 XML 排版字符，不参与可见文字布局；普通空格等其他码点保留。
       text: object.codes.map((code) => visibleCodePointText(code.text)).join(''),
-      font,
+      font: fontData,
       size: object.size,
       transform: itemMatrix,
       origin,

@@ -780,7 +780,8 @@ export function buildTextRowsFromSpecs(
     const maxHeight = Math.max(first?.height ?? 0, entry.height);
     if (first && entry.perp - first.perp <= BAND_MERGE_RATIO * maxHeight) {
       current.push(entry);
-      groupBand.set(entry.group, bands.length);
+      // 当前行带的下标是 `bands.length - 1`：`bands` 里已有该对象，不能指向下一个尚未创建的行带。
+      groupBand.set(entry.group, bands.length - 1);
       continue;
     }
     current = [entry];

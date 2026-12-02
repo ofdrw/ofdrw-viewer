@@ -9,7 +9,7 @@ import type { DisplayList } from '../common/display-list';
 import type { Box, DecodedImage, ImageDataLike, PaintSpec } from '../common/types';
 import type { CanvasRenderingContext2DLike, Renderer } from '../renderer/types';
 import type { DeferredImagePlan } from './object';
-import type { FontFaceSet } from '../font/types';
+import type { ResolvedFont } from '../font/types';
 import type {
   Annotation,
   CompositeObject,
@@ -71,7 +71,7 @@ export interface PreparePageLoader {
    * @param resources 本页（含模板/复合/底纹递归）引用的字体资源，已去重。
    * @returns 字体资源 ID → 字体面集合；无可用字体时返回空 Map，不抛整页错误。
    */
-  loadFontFaces(resources: readonly FontResource[]): Promise<ReadonlyMap<ResourceId, FontFaceSet>>;
+  loadFontFaces(resources: readonly FontResource[]): Promise<ReadonlyMap<ResourceId, ResolvedFont>>;
   /**
    * 解码一个图片资源。
    *
@@ -190,8 +190,8 @@ export interface PreparedPageBundle {
   page: PreparedPage;
   /** 按 `page.templates` 引用顺序解码的模板页。 */
   templates: readonly PageModel[];
-  /** 字体资源 ID → 字体面集合；绘制文字时直接取用。 */
-  fonts: ReadonlyMap<ResourceId, FontFaceSet>;
+  /** 字体资源 ID → 解析后的字体（字体链 + 编码语义）；绘制文字时直接取用。 */
+  fonts: ReadonlyMap<ResourceId, ResolvedFont>;
   /** 图片资源 ID → 解码结果；含主图/替换图/蒙版，绘制时再 createImage。 */
   images: ReadonlyMap<ResourceId, DecodedImage>;
   /** 以复合/底纹资源 ID 为键的独立块（displayList 必填）；注释在 page.annotationBlocks。 */
@@ -993,7 +993,7 @@ async function loadFontsSafely(
   loader: PreparePageLoader,
   resources: readonly FontResource[],
   warn: (code: string, message: string, objectId?: ResourceId) => void,
-): Promise<ReadonlyMap<ResourceId, FontFaceSet>> {
+): Promise<ReadonlyMap<ResourceId, ResolvedFont>> {
   if (resources.length === 0) return new Map();
   try {
     return await loader.loadFontFaces(resources);

@@ -14,7 +14,7 @@ import type {
 } from '../../src/model/types';
 import type { PreparedPageBundle } from '../../src/render/prepare';
 import { setBlockStyles } from '../../src/render/object';
-import type { FontFaceSet } from '../../src/font/types';
+import type { ResolvedFont } from '../../src/font/types';
 import type { ResolvedStyle } from '../../src/style/types';
 import type { TextCharMm } from '../../src/render/text-content';
 import {
@@ -30,8 +30,8 @@ import {
 } from '../text-layout/fake-font';
 
 /** 假字体：A/B 的 advance 分别为 500/600 字体单位。 */
-function makeFaces(): FontFaceSet {
-  return createFakeFaceSet(
+function makeFaces(): ResolvedFont {
+  const faces = createFakeFaceSet(
     createFakeFace({
       key: 'face-a',
       family: 'Content Sans',
@@ -41,6 +41,7 @@ function makeFaces(): FontFaceSet {
       ],
     }),
   );
+  return { ...faces, encoding: 'unicode' };
 }
 
 /** 创建页面模型。 */
@@ -373,7 +374,7 @@ describe('文本内容收集 - 字符映射与可见性', () => {
       glyphs: [{ gid: 9, advanceWidth: 1000 }],
     });
     const prepared = makePrepared({ page: textPage(object) });
-    prepared.fonts = new Map([['1', createFakeFaceSet(face)]]);
+    prepared.fonts = new Map([['1', { ...createFakeFaceSet(face), encoding: 'unicode' as const }]]);
     const item = collectTextPageMm(prepared).items[0];
     expect(item.chars).toHaveLength(2);
     expect(item.chars![0].approximate).toBe(true);

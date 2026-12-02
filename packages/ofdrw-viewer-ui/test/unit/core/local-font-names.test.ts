@@ -206,18 +206,21 @@ describe('expandLocalFontCandidates 别名为辅、内置表优先（T-P3、T-P4
     expect(names.some((name) => name.toUpperCase() === 'FZSSK--GBK1-0')).toBe(true);
   });
 
-  it('表外字体不做大小写推断：原始名原样保留，不派生「首字母大写」候选', () => {
+  it('表外字体只生成命名变体，不做大小写推断', () => {
     // `Noto Serif SC` 未命中内置表：设计 §1.3 只要求「不推断大小写」，
-    // 文档原始名作为最后候选原样保留（带空格也不改写，交由查询端判定）。
+    // 文档原始名原样保留，另补去空格与常见 PostScript 后缀变体。
     const result = candidatesOf({ fontName: 'Noto Serif SC' });
     expect(result.base).toBeUndefined();
-    // 唯一候选就是原始名本身：没有任何推断产物。
-    expect(result.names).toEqual(['Noto Serif SC']);
-    expect(result.names.some((name) => name !== 'Noto Serif SC')).toBe(false);
+    expect(result.names).toContain('Noto Serif SC');
+    expect(result.names).toContain('NotoSerifSC');
+    expect(result.names).toContain('NotoSerifSC-Regular');
+    // 不做「首字母大写」推断。
+    expect(result.names).not.toContain('Notoserifsc');
 
-    // 已是合法 PostScript 形态的表外名同样原样保留。
+    // 已带 PostScript 后缀的表外名不再重复追加后缀。
     const postscript = candidatesOf({ fontName: 'NotoSansSC-Regular' });
     expect(postscript.names).toContain('NotoSansSC-Regular');
+    expect(postscript.names).not.toContain('NotoSansSC-Regular-Regular');
   });
 });
 
@@ -228,7 +231,13 @@ describe('expandLocalFontCandidates 大小写与空格不产生错误候选（T-
     const lower = namesOf({ fontName: 'simsun' });
     const upper = namesOf({ fontName: 'SimSun' });
     expect([...lower]).toEqual([...upper]);
-    expect([...lower]).toEqual(['SimSun', 'STSong', 'NSimSun', 'SourceHanSerifSC-Regular']);
+    expect([...lower]).toEqual([
+      'SimSun',
+      'STSong',
+      'NSimSun',
+      'SourceHanSerifSC-Regular',
+      'SimSun-Regular',
+    ]);
     expect(lower).toContain('SimSun');
   });
 
@@ -299,5 +308,18 @@ describe('expandLocalFontCandidates 中文名不得进入候选（§0.2 查询�
     // 表外中文声明无法推断 PostScript 名，宁可不查也不塞中文串。
     const names = namesOf({ fontName: '某未知宋体字体' });
     expect(names.every((name) => !/[^\x00-\x7f]/.test(name))).toBe(true);
+  });
+});
+
+describe('expandLocalFontCandidates 符号字体面名', () => {
+  it('Wingdings / Symbol 使用真实 PostScript 面名', () => {
+    // 文档声明名与字体面名不一致：Wingdings 的面名是 Wingdings-Regular，Symbol 是 SymbolMT。
+    expect(namesOf({ fontName: 'Wingdings' })).toContain('Wingdings-Regular');
+    expect(namesOf({ fontName: 'Symbol' })).toContain('SymbolMT');
+    expect(namesOf({ fontName: 'Wingdings 2' })).toContain('Wingdings2');
+    expect(namesOf({ fontName: 'Wingdings 3' })).toContain('Wingdings3');
+    expect(namesOf({ fontName: 'Webdings' })).toContain('Webdings');
+    // 表内字体同样补 `MT` 变体：系统 Arial 的面名是 ArialMT。
+    expect(namesOf({ fontName: 'Arial' })).toContain('ArialMT');
   });
 });

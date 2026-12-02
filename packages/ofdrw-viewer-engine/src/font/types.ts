@@ -62,12 +62,35 @@ export interface FontFace {
    * @returns 字形或 null。
    */
   glyph(glyphId: number): Glyph | null;
+  /** 是否存在 Windows Symbol cmap（platform=3, encoding=0）。 */
+  readonly hasSymbolCmap: boolean;
+  /** 是否存在 Unicode cmap（platform=0 或 platform=3 的 Unicode 编码）。 */
+  readonly hasUnicodeCmap: boolean;
+  /**
+   * 按符号字体的 8 位编码取字形；非符号字体或缺失码位返回 null。
+   *
+   * @param code 8 位编码，0–255。
+   * @returns 字形或 null。
+   */
+  glyphForSymbolCode(code: number): Glyph | null;
 }
 
 /** 主字体 + 按顺序回退的字体链。 */
 export interface FontFaceSet {
   primary: FontFace;
   fallbacks: FontFace[];
+}
+
+/** 一个字体资源解析后的结果：字体链 + 声明字体的编码语义。 */
+export interface ResolvedFont extends FontFaceSet {
+  /** 声明字体的编码语义；有 Windows Symbol cmap 时为 `symbol`。 */
+  readonly encoding: 'unicode' | 'symbol';
+  /**
+   * 文档声明的那个字体面；字体缺失时为 undefined。
+   *
+   * 私用区/符号码只允许由这个字体面解释，替代字体不参与，避免用 Wingdings 冒充 Symbol。
+   */
+  readonly symbolFace?: FontFace;
 }
 
 /** 字体层 warning 回调；上下文只携带资源 ID，去重由上层 WarningCollector 负责。 */

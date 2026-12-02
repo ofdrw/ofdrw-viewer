@@ -1,17 +1,13 @@
 /**
  * OFD.xml 的 DocInfo 文档属性解码。
  *
- * 日期保留原文；非法日期或缺失必填名称的自定义字段只 warning 后跳过。
+ * 日期字段按原文保留，不强制校验格式；缺失必填名称的自定义字段只 warning 后跳过。
  */
 
 import type { XmlNode } from '../xml/types';
 import type { DocInfo } from './types';
 import type { DecodeOptions } from './decode';
 import { attr, child, childText, children, emitWarning } from './decode-utils';
-
-/** 日期格式：YYYY-MM-DD，可带时间与可选时区。 */
-const DATE_PATTERN =
-  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
 /**
  * 解码 DocInfo。
@@ -31,8 +27,8 @@ export function decodeDocInfo(node: XmlNode, options: DecodeOptions = {}): DocIn
   setText(node, 'Creator', 'creator', result);
   setText(node, 'CreatorVersion', 'creatorVersion', result);
   setText(node, 'DocUsage', 'docUsage', result);
-  setDate(node, 'CreationDate', 'creationDate', result, options);
-  setDate(node, 'ModDate', 'modDate', result, options);
+  setDate(node, 'CreationDate', 'creationDate', result);
+  setDate(node, 'ModDate', 'modDate', result);
 
   const rawKeywords = childText(node, 'Keywords');
   if (rawKeywords) {
@@ -70,42 +66,18 @@ function setText<K extends keyof DocInfo>(
   if (value) target[key] = value as DocInfo[K];
 }
 
-/** 读取日期字段；非法日期 warning 后跳过，日期保持原文。 */
+/**
+ * 读取日期字段并原样保留。
+ *
+ * OFD 的日期写法并不统一（如 `2014-8-24T12:4:44`），只作为展示字符串使用，
+ * 不做格式校验，避免把合法文档误报为 `W_METADATA_FIELD`。
+ */
 function setDate(
   node: XmlNode,
   element: string,
   key: 'creationDate' | 'modDate',
   target: DocInfo,
-  options: DecodeOptions,
 ): void {
   const value = childText(node, element);
-  if (!value) return;
-  if (!isValidDate(value)) {
-    emitWarning(options, 'W_METADATA_FIELD', `${element} 不是合法日期：${JSON.stringify(value)}`);
-    return;
-  }
-  target[key] = value;
-}
-
-/** 校验日期文本；接受 YYYY-MM-DD 与带时间的 ISO 形式。 */
-function isValidDate(value: string): boolean {
-  const match = DATE_PATTERN.exec(value);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  if (match[4] !== undefined) {
-    const hour = Number(match[4]);
-    const minute = Number(match[5]);
-    const second = match[6] === undefined ? 0 : Number(match[6]);
-    if (hour > 23 || minute > 59 || second > 59) return false;
-  }
-  // 用 UTC 校验真实日历日，避免 2021-02-31 之类通过。
-  const date = new Date(Date.UTC(year, month - 1, day));
-  return (
-    date.getUTCFullYear() === year &&
-    date.getUTCMonth() === month - 1 &&
-    date.getUTCDate() === day
-  );
+  if (value) target[key] = value;
 }

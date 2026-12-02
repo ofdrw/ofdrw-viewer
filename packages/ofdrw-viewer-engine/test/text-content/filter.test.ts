@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { PageModel, TextObject } from '../../src/model/types';
-import type { FontFaceSet } from '../../src/font/types';
+import type { ResolvedFont } from '../../src/font/types';
 import type { ResolvedStyle } from '../../src/style/types';
 import { setBlockStyles } from '../../src/render/object';
 import { collectTextPageMm } from '../../src/render/text-content';
@@ -18,14 +18,15 @@ import {
 } from '../text-layout/fake-font';
 
 /** 假字体：A 的 advance 为 500 字体单位。 */
-function makeFaces(): FontFaceSet {
-  return createFakeFaceSet(
+function makeFaces(): ResolvedFont {
+  const faces = createFakeFaceSet(
     createFakeFace({
       key: 'face-a',
       family: 'Content Sans',
       glyphs: [{ gid: 1, codePoints: [0x41], advanceWidth: 500 }],
     }),
   );
+  return { ...faces, encoding: 'unicode' };
 }
 
 /** 创建页面模型。 */

@@ -15,6 +15,9 @@ import { resolvePaint } from './paint';
 export { createDefaultStyle } from './defaults';
 export type { DefaultStyleOptions } from './defaults';
 
+/** 文字描边缺省线宽系数：`Size × 系数`，与合成粗体线宽保持一致。 */
+const TEXT_STROKE_DEFAULT_FACTOR = 0.02;
+
 /** 样式作用域；从图层到对象逐层嵌套。 */
 export interface StyleScope {
   /** 作用域类型。 */
@@ -153,7 +156,8 @@ export class StyleResolver {
       : {};
     const kind = kindDefaults(object.kind);
 
-    const lineWidth = object.lineWidth ?? drawParam.lineWidth ?? inherited.lineWidth;
+    const explicitLineWidth = object.lineWidth ?? drawParam.lineWidth;
+    let lineWidth = explicitLineWidth ?? inherited.lineWidth;
     const lineCap = object.cap ?? drawParam.lineCap ?? inherited.lineCap;
     const lineJoin = object.join ?? drawParam.lineJoin ?? inherited.lineJoin;
     const miterLimit = object.miterLimit ?? drawParam.miterLimit ?? inherited.miterLimit;
@@ -179,6 +183,11 @@ export class StyleResolver {
     if (object.kind === 'text') {
       fill = object.fill;
       stroke = object.stroke;
+      // 文档默认线宽 0.353mm 用于 3~4mm 字高的 CJK 文字会填死内腔；
+      // 未显式指定线宽时按字号比例取细线，效果与合成粗体一致。
+      if (stroke && explicitLineWidth === undefined && lineWidth === this.defaultStyle.lineWidth) {
+        lineWidth = object.size * TEXT_STROKE_DEFAULT_FACTOR;
+      }
     } else if (object.kind === 'path') {
       fill = object.fill;
       stroke = object.stroke;

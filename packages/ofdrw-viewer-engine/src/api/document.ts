@@ -88,7 +88,7 @@ import type {
   TextContent,
   TextContentOptions,
 } from './ui-types';
-import type { FontFaceSet } from '../font/types';
+import type { ResolvedFont } from '../font/types';
 import type { OfdRootInfo } from '../model/decode';
 import type { PageAreaCandidate } from '../model/page-area';
 import { decodePageAreaXml } from '../model/page-info';
@@ -3842,8 +3842,8 @@ export class OFDDocument {
   private async loadFontFaces(
     resources: readonly FontResource[],
     signal: AbortSignal,
-  ): Promise<ReadonlyMap<ResourceId, FontFaceSet>> {
-    const result = new Map<ResourceId, FontFaceSet>();
+  ): Promise<ReadonlyMap<ResourceId, ResolvedFont>> {
+    const result = new Map<ResourceId, ResolvedFont>();
     await Promise.all(
       resources.map(async (font) => {
         if (signal.aborted) return;

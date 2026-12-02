@@ -16,6 +16,7 @@ import type {
   FontWarningCallback,
   FontFaceCreateOptions,
   Glyph,
+  ResolvedFont,
 } from './types';
 import type { WarningCode } from '../warnings';
 
@@ -185,7 +186,7 @@ function withExplicitGlyphTrust(
  */
 export class FontLibrary {
   private readonly embedded = new Map<string, FontFace>();
-  private readonly resolved = new Map<string, Promise<FontFaceSet | null>>();
+  private readonly resolved = new Map<string, Promise<ResolvedFont | null>>();
   private readonly defaultFonts: FontInput[];
   private readonly supplementary: FontInput[];
   private readonly maxFontBytes: number;
@@ -237,7 +238,7 @@ export class FontLibrary {
    * @param font 字体资源定义。
    * @returns 字体链；无任何可用字体时返回 null 并 warning。
    */
-  resolve(font: FontResource): Promise<FontFaceSet | null> {
+  resolve(font: FontResource): Promise<ResolvedFont | null> {
     if (this.disposed) return Promise.resolve(null);
     const key = fontCacheKey(font);
     const cached = this.resolved.get(key);
@@ -305,7 +306,7 @@ export class FontLibrary {
    * @param key 缓存键。
    * @returns 字体链或 null。
    */
-  private async resolveUncached(font: FontResource, key: string): Promise<FontFaceSet | null> {
+  private async resolveUncached(font: FontResource, key: string): Promise<ResolvedFont | null> {
     const embeddedFace = this.embedded.get(key);
     const providerFaces: FontFace[] = [];
     if (!embeddedFace) {
@@ -351,7 +352,19 @@ export class FontLibrary {
       seen.add(face.key);
       fallbacks.push(face);
     }
-    return { primary, fallbacks };
+    // 声明字体面：内嵌/Provider 优先，其次在字体链里按名称找精确匹配。
+    const declaredFace =
+      embeddedFace ??
+      this.pickBestFace(providerFaces, font) ??
+      [primary, ...fallbacks].find((face) => matchesDeclaredFont(face, font));
+    const encoding =
+      declaredFace?.hasSymbolCmap && !declaredFace.hasUnicodeCmap ? 'symbol' : 'unicode';
+    return {
+      primary,
+      fallbacks,
+      encoding,
+      ...(declaredFace ? { symbolFace: declaredFace } : {}),
+    };
   }
 
   /**
@@ -553,22 +566,75 @@ function hasExplicitGlyphId(
   );
 }
 
+/** 私用区符号码范围：`U+F000–U+F0FF` 表示字体 8 位编码。 */
+const SYMBOL_CODE_START = 0xf000;
+const SYMBOL_CODE_END = 0xf0ff;
+
+/**
+ * 判断码点是否是符号字体的私用区编码。
+ *
+ * @param codePoint Unicode 码点。
+ * @returns 位于 `U+F000–U+F0FF` 时返回 true。
+ */
+function isSymbolCode(codePoint: number): boolean {
+  return codePoint >= SYMBOL_CODE_START && codePoint <= SYMBOL_CODE_END;
+}
+
+/**
+ * 从字体面取普通 Unicode 字形。
+ *
+ * @param face 字体面。
+ * @param codePoint Unicode 码点。
+ * @returns 字形；缺字或 .notdef 返回 null。
+ */
+function unicodeGlyph(face: FontFace, codePoint: number): Glyph | null {
+  if (!face.hasCmap) return null;
+  const glyph = face.glyphForCodePoint(codePoint);
+  return glyph && glyph.id !== 0 ? glyph : null;
+}
+
+/**
+ * 判断字体面是否为文档声明的那个字体。
+ *
+ * 内嵌字体直接信任；其余按 FontName/FamilyName 与字体面 family/PostScript 名做归一化匹配。
+ *
+ * @param face 字体面。
+ * @param font 字体资源。
+ * @returns 匹配时返回 true。
+ */
+function matchesDeclaredFont(face: FontFace, font: FontResource): boolean {
+  if (face.key.startsWith('embedded:')) return true;
+  const wanted = [font.fontName, font.familyName]
+    .map((name) => (typeof name === 'string' ? normalizeFontName(name) : ''))
+    .filter((name) => name.length > 0);
+  if (wanted.length === 0) return false;
+  const family = normalizeFontName(face.family);
+  const postscript = normalizeFontName(face.postscriptName ?? '');
+  return wanted.some(
+    (want) => family === want || postscript === want || postscript.startsWith(want),
+  );
+}
+
 /**
  * 在字体链中逐字形回退解析。
  *
- * 显式 gid 属于文档指定的原字体：主字体可信任 GID 时先用 GID 取字形，
- * 越界或为 .notdef 才回落 cmap；主字体是替代字体时 GID 不可套用，
- * 不回落 cmap，而是返回 `untrustedGid` 结果，由调用方决定跳过该文字对象。
+ * 规则：
+ * - 显式 gid 只对可信的原字体使用；
+ * - `U+F000–U+F0FF` 私用区码只由文档声明的字体面解释，替代字体不参与；
+ * - 符号字体（有 Symbol cmap）的非 Unicode 码按字体自身 8 位编码查；
+ * - 其余码点走普通 Unicode cmap 与逐字形回退。
  *
  * @param codePoint Unicode 码点。
  * @param explicitGlyphId CGTransform 给出的显式 gid；无则为 null/undefined。
  * @param faces 主字体与回退链。
+ * @param font 解析结果（含声明字体面与编码语义）；缺省时按纯 Unicode 处理。
  * @returns 命中的字体面与字形；GID 不可信任时返回 `untrustedGid`；全部缺失时返回 null。
  */
 export function resolveGlyph(
   codePoint: number,
   explicitGlyphId: number | null | undefined,
   faces: FontFaceSet,
+  font?: ResolvedFont,
 ): GlyphResolution | null {
   const hasGid = hasExplicitGlyphId(explicitGlyphId);
   // 主字体是替代字体而文档给了 GID：GID 语义属于原字体，必须整体拒绝，
@@ -582,13 +648,31 @@ export function resolveGlyph(
       return { face: faces.primary, glyph, fallback: false, explicit: true };
     }
   }
-  if (faces.primary.hasCmap) {
-    const glyph = faces.primary.glyphForCodePoint(codePoint);
-    if (glyph) return { face: faces.primary, glyph, fallback: false };
+
+  const source = font?.symbolFace;
+  if (isSymbolCode(codePoint)) {
+    // 私用区码没有声明字体时宁可缺字，也不拿替代字体的同码位字形冒充。
+    if (!source) return null;
+    const unicode = unicodeGlyph(source, codePoint);
+    if (unicode) return { face: source, glyph: unicode, fallback: source !== faces.primary };
+    if (source.hasSymbolCmap) {
+      const glyph = source.glyphForSymbolCode(codePoint & 0xff);
+      if (glyph) return { face: source, glyph, fallback: source !== faces.primary };
+    }
+    return null;
   }
+
+  if (font?.encoding === 'symbol' && source && codePoint <= 0xff) {
+    // 符号字体的 8 位码由字体自身 cmap 解释；缺失时不跨字体回退。
+    const glyph = source.glyphForSymbolCode(codePoint);
+    if (glyph) return { face: source, glyph, fallback: source !== faces.primary };
+    return null;
+  }
+
+  const primaryGlyph = unicodeGlyph(faces.primary, codePoint);
+  if (primaryGlyph) return { face: faces.primary, glyph: primaryGlyph, fallback: false };
   for (const face of faces.fallbacks) {
-    if (!face.hasCmap) continue;
-    const glyph = face.glyphForCodePoint(codePoint);
+    const glyph = unicodeGlyph(face, codePoint);
     if (glyph) return { face, glyph, fallback: true };
   }
   return null;

@@ -592,12 +592,12 @@ function textPathProvider(
   context: DrawObjectContext,
 ): (text: TextObject) => ReturnType<typeof buildTextPath> {
   return (text) => {
-    const faces = context.prepared.fonts.get(text.font);
-    if (!faces) {
+    const font = context.prepared.fonts.get(text.font);
+    if (!font) {
       context.onWarning?.('W_UNSUPPORTED_CLIP', `字体 ${text.font} 未加载，文字裁剪已忽略`, text.id);
       return [];
     }
-    return buildTextPath(text, faces);
+    return buildTextPath(text, font, { font });
   };
 }
 
@@ -609,8 +609,8 @@ function textPathProvider(
  * @param style 已结算样式。
  */
 function drawText(context: DrawObjectContext, object: TextObject, style: ResolvedStyle): void {
-  const faces = context.prepared.fonts.get(object.font);
-  if (!faces) {
+  const font = context.prepared.fonts.get(object.font);
+  if (!font) {
     context.onWarning?.('W_FONT_MISSING', `字体 ${object.font} 未加载，已跳过文字`, object.id);
     return;
   }
@@ -618,7 +618,8 @@ function drawText(context: DrawObjectContext, object: TextObject, style: Resolve
     {
       renderer: context.renderer,
       binder: context.binder,
-      faces,
+      faces: font,
+      font,
       ...(context.onWarning ? { onWarning: context.onWarning } : {}),
     },
     object,
