@@ -136,7 +136,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
-      - name: 安装依赖
+      # Windows 上 pnpm 默认用硬链接安装依赖；TypeScript 的 native realpath 会把
+      # `@types/node` 解析回 `.pnpm-store` 的哈希文件，导致 TS6231。复制安装可避免。
+      - name: 安装依赖（Windows）
+        if: runner.os == 'Windows'
+        run: pnpm install --frozen-lockfile --package-import-method=copy
+
+      - name: 安装依赖（Unix）
+        if: runner.os != 'Windows'
         run: pnpm install --frozen-lockfile
 
       # CLI 通过包名引入 crypto 与 engine（node_modules 解析到各自的 dist 类型声明），
@@ -279,7 +286,14 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
 
-      - name: 安装依赖
+      # Windows 上 pnpm 默认用硬链接安装依赖；TypeScript 的 native realpath 会把
+      # `@types/node` 解析回 `.pnpm-store` 的哈希文件，导致 TS6231。复制安装可避免。
+      - name: 安装依赖（Windows）
+        if: runner.os == 'Windows'
+        run: pnpm install --frozen-lockfile --package-import-method=copy
+
+      - name: 安装依赖（Unix）
+        if: runner.os != 'Windows'
         run: pnpm install --frozen-lockfile
 
       # api-server 通过包名引入 crypto 与 engine（node_modules 解析到各自 dist 的类型声明），
