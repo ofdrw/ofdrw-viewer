@@ -1,6 +1,6 @@
 {
   "name": "@ofdrw/ofdrw-viewer-api-server",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "OFD HTTP 解析服务：转图片、空间文本、元信息查询与签名验证",
   "license": "MIT",
   "type": "module",
