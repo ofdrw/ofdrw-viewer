@@ -1,14 +1,35 @@
-# 在线演示站
+# ofdrw-viewer-ui 阅读器演示站
 
 `ofdrw-viewer-ui` 的静态演示站，部署在 GitHub Pages 上，访问链接：
 
 **<https://ofdrw.github.io/ofdrw-viewer/>**
 
+## iframe 集成（零代码，成本最低）
+
+从 [GitHub Releases](https://github.com/ofdrw/ofdrw-viewer/releases/latest) 下载 `ofdrw-viewer-ui-demo-<version>.zip`，
+解压后作为**站点根目录**自托管（推荐独立子域，如 `https://viewer.example.com/`），再嵌入 `<iframe>` 即可：
+
+```html
+<iframe
+  src="https://viewer.example.com/?dock=off&file=/docs/demo.ofd"
+  title="OFD 阅读器"
+  style="width: 100%; height: 640px; border: 0"
+  loading="lazy"
+  allow="fullscreen"
+></iframe>
+```
+
+- `?dock=off` 隐藏演示站底部控件；`?file=` 为文档地址，相对路径按阅读器页面解析，可用本站路径或完整 URL；`?base64=`、`?fonts=` 见下方参数说明。
+- 静态包按根路径构建，子路径部署需用 `BASE_PATH=/ofd-viewer/ pnpm -C demo build` 重新构建；文档跨域时需对方允许 CORS。
+
+
+## 在线演示与地址参数
+
 页面只使用 `<ofd-viewer>` Web Component，支持打开本地 `.ofd` 文件、内置样例、主题、语言与字体档位切换，并在状态栏显示 UI / engine / crypto 版本号。所有文档都在浏览器本地解析与渲染，不会上传。
 
 站点不再自己解析文档 URL：直接用 UI 的查询参数预览能力。
 
-- `?file=`：完整 http(s) URL，或相对当前页面的路径（如 `?file=samples/doc1File.ofd`）；相对路径由 UI 按页面地址解析，部署到子路径也无需额外处理。
+- `?file=`：完整 http(s) URL，或相对当前页面的路径（如 `?file=samples/doc1File.ofd`）；相对路径由 UI 按页面地址解析，站点部署在子路径时也无需改代码（但构建时仍需注入 `BASE_PATH`，见 [构建产物](#构建产物)）。
 - `?base64=`：纯 Base64 或 `data:application/ofd;base64,...` 形式的内联文档。
 - 两者同时存在时 `file` 优先；切换示例或本地文件时，站点会把 `?file=` 同步到地址栏，便于复制分享。
 

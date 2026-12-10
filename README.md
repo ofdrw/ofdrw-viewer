@@ -30,6 +30,8 @@ npm install -g @ofdrw/ofdrw-viewer-api-server  # OFD HTTP 解析服务
 
 ### 📖 HTML5 OFD阅读器
 
+[*进入了解 ofdrw-viewer-ui*🔗](packages/ofdrw-viewer-ui/README.md)
+
 功能完备的产品级别的HTML5 OFD阅读器，支持可视化浏览、书签、缩略图、逐页图层显示控制、解密、验证等阅读器功能，可以用于快速接入实现OFD在线预览；
 
 [**👉 在线体验**： *https://ofdrw.github.io/ofdrw-viewer/index.html*](https://ofdrw.github.io/ofdrw-viewer/index.html)
@@ -37,30 +39,40 @@ npm install -g @ofdrw/ofdrw-viewer-api-server  # OFD HTTP 解析服务
 [![ofdrw/ofdrw-viewer-ui 演示](docs/img/ofdrw-viewer-ui-showcase.gif)](packages/ofdrw-viewer-ui/README.md)
 
 
-[*进入了解 ofdrw-viewer-ui*🔗](packages/ofdrw-viewer-ui/README.md)
-
 ### 🛠️ 多平台终端图片转换命令
+
+[*进入了解 ofdrw-viewer-cli*🔗](packages/ofdrw-viewer-cli/README.md)
+
 
 CLI命令把 OFD 转换为图片格式（PNG/JPEG/WebP），并支持可导出文字位置，适用于终端环境OFD图片转换、智能体协作；
 
 [![ofdrw-viewer-cli 演示](packages/ofdrw-viewer-cli/docs/img/demo.gif)](packages/ofdrw-viewer-cli/README.md)
 
-[*进入了解 ofdrw-viewer-cli*🔗](packages/ofdrw-viewer-cli/README.md)
 
 ### 🌐 OFD HTTP 解析服务
 
+[*进入了解 ofdrw-viewer-api-server*🔗](packages/ofdrw-viewer-api-server/README.md)
+
 以 HTTP 服务对外提供 OFD 解析能力（转图片、文字空间坐标、文档信息、签名验证与作业管理），任何语言都能调用，前端与后端服务可直接接入；也可安装为自包含二进制，解压即用。
 
+启动服务
 ```bash
+# 启动服务
 ofdrw-api-server --workdir /srv/ofd
+```
+
+```bash
+# 调用转换功能
 curl -s -X POST http://127.0.0.1:7860/api/convert -F file=@invoice.ofd -F pages=1 -F dpi=150 -o convert.json
 ```
 
 接口文档：[docs/API.md](packages/ofdrw-viewer-api-server/docs/API.md) · OpenAPI：[docs/openapi.json](packages/ofdrw-viewer-api-server/docs/openapi.json)
 
-[*进入了解 ofdrw-viewer-api-server*🔗](packages/ofdrw-viewer-api-server/README.md)
+
 
 ### 🎨 OFD渲染引擎库
+
+[*进入了解 ofdrw-viewer-engine*🔗](packages/ofdrw-viewer-engine/README.md)
 
 通过 API 控制 OFD 页面绘制、文档信息获取，支持浏览器、Node.js 和小程序等多平台；
 
@@ -78,14 +90,14 @@ await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise
 await doc.close();
 ```
 
-[*进入了解 ofdrw-viewer-engine*🔗](packages/ofdrw-viewer-engine/README.md)
-
 
 ### 🔐 OFD密码工具库
 
+[*进入了解 ofdrw-viewer-crypto*🔗](packages/ofdrw-viewer-crypto/README.md)
+
+
 检测/解密加密文档，解析电子印章与时间戳，提供 SM2/SM3/SM4 签名验证、证书链/信任根校验与防夹带完整性检查；
 
-[*进入了解 ofdrw-viewer-crypto*🔗](packages/ofdrw-viewer-crypto/README.md)
 
 ## 🤖 智能体集成（SKILL）
 

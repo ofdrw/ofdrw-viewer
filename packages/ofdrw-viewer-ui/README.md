@@ -54,6 +54,8 @@ await viewer.ready;
 - [React 示例项目](../../examples/viewer-ui-react/)：Vite + React 19
 - [Vue 示例项目](../../examples/viewer-ui-vue/)：Vite + Vue 3
 
+不想引入代码依赖时，还可以下载 [GitHub Releases](https://github.com/ofdrw/ofdrw-viewer/releases/latest) 里的演示站静态包自托管（`ofdrw-viewer-ui-demo`），再用 `<iframe>` 零代码嵌入，见[演示站 iframe 集成文档](../../demo/README.md)。
+
 ## 🤖 智能体 SKILL
 
 本包提供智能体协作指南（SKILL），若你是智能体，请按照以下指南完成阅读器接入与调用：

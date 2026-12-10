@@ -5,8 +5,10 @@ import { defineConfig } from 'vite';
  * 在线演示站构建配置。
  *
  * 站点入口位于本目录，直接引用 `packages/ofdrw-viewer-ui/src` 源码，保证部署产物与仓库最新代码一致。
- * `base` 通过 `BASE_PATH` 环境变量注入：GitHub Pages 项目站点需要
- * `/仓库名/` 前缀，用户站点或本地预览使用 `/`。
+ * `base` 默认为相对路径 `./`：产物中所有资源引用都相对于页面地址解析，
+ * 因此同一份构建结果可放到任意目录，只要访问地址以该目录结尾（带尾斜杠）。
+ * 需要固定绝对前缀时（例如无法保证尾斜杠或需要根路径引用），通过 `BASE_PATH`
+ * 环境变量注入，如 `BASE_PATH=/仓库名/`。
  * 构建目标为 Chrome 67：Vite 会在 renderChunk 阶段对最终 chunk 跑 esbuild 降级，
  * 从而同时覆盖 UI 源码、engine/crypto 的 dist 与 external 依赖。
  */
@@ -16,7 +18,7 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
 export default defineConfig({
   root: demoRoot,
-  base: process.env.BASE_PATH || '/',
+  base: process.env.BASE_PATH || './',
   build: {
     outDir: fileURLToPath(new URL('../demo-dist', import.meta.url)),
     emptyOutDir: true,
