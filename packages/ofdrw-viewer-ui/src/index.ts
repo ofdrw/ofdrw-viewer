@@ -131,6 +131,7 @@ export type {
   ViewerFontOptions,
 } from './font';
 export type {
+  CacheOptions,
   FontAliasTable,
   FontInput,
   FontMatchRequest,

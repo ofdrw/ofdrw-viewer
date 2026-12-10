@@ -17,6 +17,7 @@ import type { DecodedImage } from '../../src/common/types';
 import type { ResolvedFont } from '../../src/font/types';
 import type { PreparePageLoader } from '../../src/render/prepare';
 import { preparePage } from '../../src/render/prepare';
+import { OFDError } from '../../src/errors';
 import { drawPage } from '../../src/render/page';
 import { FakeRenderer } from './path/fake-renderer';
 
@@ -315,6 +316,79 @@ describe('preparePage', () => {
     drawPage(bundle, renderer, {} as never, { width: 794, height: 1123, dpi: 96 });
     expect(renderer.callsOf('drawImage')).toHaveLength(0);
     expect(renderer.ops().at(-1)).toBe('endPage');
+  });
+
+  it('图片解码被取消时上抛 OFD_ABORTED，不误报 W_IMAGE_DECODE', async () => {
+    const warnings: string[] = [];
+    const resource: ImageResource = { id: 'i-cancel', mediaFile: 'Res/a.png', format: 'png' };
+    const model = page([{ type: 'Body', children: [image('im-cancel', 'i-cancel')] }]);
+    const base = loader();
+    await expect(
+      preparePage({
+        page: model,
+        resources: scope({ images: [resource] }),
+        loader: {
+          ...base,
+          async decodeImage() {
+            throw new OFDError('OFD_ABORTED', '渲染已取消');
+          },
+        },
+        onWarning: (warning) => warnings.push(warning.code),
+      }),
+    ).rejects.toMatchObject({ code: 'OFD_ABORTED' });
+    expect(warnings).not.toContain('W_IMAGE_DECODE');
+  });
+
+  it('字体加载被取消时上抛 OFD_ABORTED，不误报 W_FONT_MISSING', async () => {
+    const warnings: string[] = [];
+    const font: FontResource = {
+      id: 'f-cancel',
+      fontName: 'F',
+      charset: 'unicode',
+      serif: false,
+      bold: false,
+      italic: false,
+      fixedSize: false,
+    };
+    const model = page([
+      {
+        type: 'Body',
+        children: [
+          {
+            kind: 'text',
+            id: 't-cancel',
+            font: 'f-cancel',
+            boundary: { x: 0, y: 0, w: 20, h: 5 },
+            size: 3,
+            hScale: 1,
+            readDirection: 0,
+            charDirection: 0,
+            weight: 400,
+            italic: false,
+            fill: true,
+            stroke: false,
+            alpha: 255,
+            visible: true,
+            codes: [],
+          },
+        ],
+      },
+    ]);
+    const base = loader();
+    await expect(
+      preparePage({
+        page: model,
+        resources: scope({ fonts: [font] }),
+        loader: {
+          ...base,
+          async loadFontFaces() {
+            throw new OFDError('OFD_ABORTED', '渲染已取消');
+          },
+        },
+        onWarning: (warning) => warnings.push(warning.code),
+      }),
+    ).rejects.toMatchObject({ code: 'OFD_ABORTED' });
+    expect(warnings).not.toContain('W_FONT_MISSING');
   });
 
   it('注释为空/不可见/无边界时跳过并 warning', async () => {

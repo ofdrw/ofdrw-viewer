@@ -259,6 +259,19 @@ export interface DecodedImage {
 }
 
 /**
+ * 图片解码目标尺寸。
+ *
+ * 引擎按图片在页面上的实际显示尺寸解码，避免超大图按原图像素占用内存；
+ * 宽高单位为设备像素，调用方按输出 DPI 换算。
+ */
+export interface ImageDecodeTarget {
+  /** 目标宽，设备像素；≤0 表示不限制。 */
+  width: number;
+  /** 目标高，设备像素；≤0 表示不限制。 */
+  height: number;
+}
+
+/**
  * 页面在指定 DPI 下的像素尺寸。
  *
  * `width`/`height` 单位为设备像素；`dpi` 为输出精度（默认 96），不是阅读器缩放。

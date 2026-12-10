@@ -65,6 +65,34 @@ describe('<ofd-viewer>', () => {
     expect((await element.exportOfd())?.filename).toBe('fake.ofd');
   });
 
+  it('cache 属性与 property 合并后下发给核心', async () => {
+    const element = document.createElement(OFD_VIEWER_TAG) as OFDViewerElement;
+    element.setAttribute('src', 'a.ofd');
+    element.cache = { pageWindow: 4, xmlBytes: 1024 };
+    element.setAttribute('cache-page-window', '9');
+    element.setAttribute('cache-image-bytes', '2048');
+    document.body.append(element);
+
+    const viewer = FakeViewer.instances[0]!;
+    // 属性优先于 property 同名项；其余 property 项保留。
+    expect(viewer.options.cache).toEqual({ pageWindow: 9, xmlBytes: 1024, imageBytes: 2048 });
+  });
+
+  it('cache 属性变更后按新值重建实例', async () => {
+    const element = document.createElement(OFD_VIEWER_TAG) as OFDViewerElement;
+    element.setAttribute('src', 'a.ofd');
+    element.setAttribute('cache-page-window', '8');
+    document.body.append(element);
+
+    const first = FakeViewer.instances[0]!;
+    expect(first.options.cache).toEqual({ pageWindow: 8 });
+
+    element.setAttribute('cache-page-window', '3');
+    await tick();
+    const second = FakeViewer.instances.at(-1)!;
+    expect(second.options.cache).toEqual({ pageWindow: 3 });
+  });
+
   it('supersample 属性在构造时下发给核心，变更后按新值重建实例', async () => {
     const element = document.createElement(OFD_VIEWER_TAG) as OFDViewerElement;
     element.setAttribute('src', 'a.ofd');

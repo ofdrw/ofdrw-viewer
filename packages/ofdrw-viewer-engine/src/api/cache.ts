@@ -73,16 +73,51 @@ export class DisposableLruCache<K, V> {
   }
 
   /**
+   * 读取值但不刷新最近使用顺序。
+   *
+   * @param key 键。
+   * @returns 值或 undefined。
+   */
+  peek(key: K): V | undefined {
+    return this.map.get(key);
+  }
+
+  /**
    * 写入并可能淘汰旧条目。
+   *
+   * 单条超过字节预算时不写入缓存，交由调用方持有：否则 `evictOverBudget`
+   * 会在写入后立即把这条本身淘汰（大图永远无法通过缓存使用）。
    *
    * @param key 键。
    * @param value 值。
+   * @returns 是否已写入缓存；单条超预算时为 false。
    */
-  set(key: K, value: V): void {
+  set(key: K, value: V): boolean {
+    const size = this.sizeOf(value);
+    if (this.maxBytes > 0 && size > this.maxBytes) return false;
     if (this.map.has(key)) this.delete(key);
     this.map.set(key, value);
-    this.bytes += this.sizeOf(value);
+    this.bytes += size;
     this.evictOverBudget();
+    return this.map.has(key);
+  }
+
+  /**
+   * 取出条目并移除，不触发释放回调。
+   *
+   * 用于调用方需要延迟释放（例如图片仍被进行中的绘制引用）的场景；所有权转移给
+   * 调用方，由调用方在安全时释放。
+   *
+   * @param key 键。
+   * @returns 值；不存在时为 undefined。
+   */
+  take(key: K): V | undefined {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key) as V;
+    this.bytes -= this.sizeOf(value);
+    if (this.bytes < 0) this.bytes = 0;
+    this.map.delete(key);
+    return value;
   }
 
   /**

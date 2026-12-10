@@ -17,6 +17,7 @@ import type {
   DocumentPermissions,
   FontAliasTable,
   FontInput,
+  CacheOptions,
   OFDOpenOptions,
   OFDSource,
   OutlineNode,
@@ -127,6 +128,8 @@ export interface DocumentControllerOptions {
   readonly onWarning?: (warning: ViewerWarning) => void;
   /** 字体配置：默认/补充字体、path/filePath 加载器与追加别名组。 */
   readonly font?: ViewerFontOptions;
+  /** 引擎缓存配置；透传给 `OFDDocument.open`。 */
+  readonly cache?: Partial<CacheOptions>;
   /**
    * 字体加载状态回调。
    *
@@ -542,13 +545,13 @@ export class DocumentController {
     } finally {
       if (hasFonts) this.options.onFontState?.('ready');
     }
-    const openOnce = (openFonts: Awaited<ReturnType<DocumentController['resolveFonts']>>) =>
-      openDocument({
-        ...extra,
-        ...openFonts,
-        ...(this.options.onWarning ? { onWarning: this.options.onWarning } : {}),
-        ...(signal ? { signal } : {}),
-      });
+    const openOnce = (openFonts: Awaited<ReturnType<DocumentController['resolveFonts']>>) => {
+      const options: OFDOpenOptions = { ...extra, ...openFonts };
+      if (this.options.cache) options.cache = this.options.cache;
+      if (this.options.onWarning) options.onWarning = this.options.onWarning;
+      if (signal) options.signal = signal;
+      return openDocument(options);
+    };
 
     let document = await openOnce(fonts);
     // 声明与开关解耦：即使尚未启用本机字体也读一次，供授权手势展开候选名。

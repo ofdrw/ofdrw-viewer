@@ -1092,12 +1092,13 @@ interface OFDWarning {
 | --- | --- | --- | --- |
 | `xmlBytes` | 16 MiB | byte | 解压后 XML 缓存 |
 | `fontBytes` | 64 MiB | byte | 字体二进制缓存 |
-| `imageBytes` | 64 MiB | byte | 解码图片缓存 |
-| `glyphCount` | 20,000 | 条 | 字形轮廓缓存 |
-| `pageModels` | 8 | 页 | 页面模型缓存 |
-| `textPages` | 4 | 页 | 文本层 mm 布局缓存（`getTextContent`） |
+| `imageBytes` | 256 MiB | byte | 解码图片文档级软预算；按页裁剪，0 表示不限制 |
+| `pageWindow` | 5 | 页 | 页面资源窗口：页模型 / 图片 / bundle / 文本统一窗口；0 表示不限制 |
+| `pageModels` | 8 | 页 | 已废弃；未设置 `pageWindow` 时作为兼容别名 |
+| `textPages` | 4 | 页 | 已废弃；未设置 `pageWindow` 时作为兼容别名 |
+| `preparedPages` | 5 | 页 | 已废弃；未设置 `pageWindow` 时作为兼容别名 |
 
-约束：`limits`/`cache` 为浅合并，未提供字段使用默认值；超限通常抛 `OFD_LIMIT_EXCEEDED` 或降级 warning。生产环境不要随意调低或置零，部分字段的 0 会回退默认值而不是表示不限。
+约束：`limits`/`cache` 为浅合并，未提供字段使用默认值；超限通常抛 `OFD_LIMIT_EXCEEDED` 或降级 warning。`pageWindow`/`imageBytes` 的 0 表示不限制。
 
 ---
 

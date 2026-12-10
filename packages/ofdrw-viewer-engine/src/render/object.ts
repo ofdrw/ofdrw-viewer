@@ -130,8 +130,13 @@ export interface DeferredImagePlan {
 /** 占位句柄 → 图片计划。 */
 const DEFERRED_IMAGE_PLANS = new WeakMap<ImageHandle, DeferredImagePlan>();
 
-/** 每个渲染器已物化的图片句柄。 */
-const IMAGE_HANDLES = new WeakMap<Renderer, Map<string, ImageHandle>>();
+/**
+ * 每个渲染器已物化的图片句柄。
+ *
+ * 键用解码结果对象而不是资源 ID：同一资源在不同缩放/DPI 下会产生不同尺寸的
+ * 解码结果，资源 ID 会命中过期句柄（其 source 可能已被释放）。
+ */
+const IMAGE_HANDLES = new WeakMap<Renderer, WeakMap<DecodedImage, ImageHandle>>();
 
 /** 块内样式；绘制期递归需要按对象取样式。 */
 const BLOCK_STYLES = new WeakMap<IndependentBlock, WeakMap<GraphicUnitBase, ResolvedStyle>>();
@@ -226,27 +231,22 @@ export function getDeferredImagePlan(handle: ImageHandle): DeferredImagePlan | u
 }
 
 /**
- * 取渲染器缓存中的图片句柄；同一资源只创建一次。
+ * 取渲染器缓存中的图片句柄；同一解码结果只创建一次。
  *
  * @param renderer 目标渲染器。
- * @param resourceId 图片资源 ID。
  * @param image 解码结果。
  * @returns 渲染器内部句柄。
  */
-function getImageHandle(
-  renderer: Renderer,
-  resourceId: ResourceId,
-  image: DecodedImage,
-): ImageHandle {
+function getImageHandle(renderer: Renderer, image: DecodedImage): ImageHandle {
   let cache = IMAGE_HANDLES.get(renderer);
   if (!cache) {
-    cache = new Map();
+    cache = new WeakMap();
     IMAGE_HANDLES.set(renderer, cache);
   }
-  const cached = cache.get(resourceId);
+  const cached = cache.get(image);
   if (cached) return cached;
   const handle = renderer.createImage(image);
-  cache.set(resourceId, handle);
+  cache.set(image, handle);
   return handle;
 }
 
@@ -298,7 +298,7 @@ export function resolveDisplayImage(
   if (!decoded) {
     throw new Error(`图片资源 ${resourceId} 未解码`);
   }
-  return getImageHandle(renderer, resourceId, decoded);
+  return getImageHandle(renderer, decoded);
 }
 
 /**
@@ -651,18 +651,18 @@ function drawImage(context: DrawObjectContext, object: ImageObject, style: Resol
   const substitutionMode = context.substitutionMode ?? 'auto';
   const mainHandle = context.deferredImages
     ? createDeferredImageHandle(object, decoded, 'main', substitutionMode)
-    : getImageHandle(context.renderer, object.resourceId, decoded);
+    : getImageHandle(context.renderer, decoded);
   const substitutionHandle =
     context.deferredImages && substitution
       ? createDeferredImageHandle(object, substitution, 'substitution', substitutionMode)
       : substitution
-        ? getImageHandle(context.renderer, object.substitution!, substitution)
+        ? getImageHandle(context.renderer, substitution)
         : undefined;
   const maskHandle =
     context.deferredImages && mask
       ? createDeferredImageHandle(object, mask, 'mask', substitutionMode)
       : mask
-        ? getImageHandle(context.renderer, object.imageMask!, mask)
+        ? getImageHandle(context.renderer, mask)
         : undefined;
 
   drawImageObject(

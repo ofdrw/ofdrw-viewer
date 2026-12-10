@@ -26,9 +26,11 @@ import {
   type ViewerFeatures,
 } from './support';
 import type {
+  CacheOptions,
   CertificateSource,
   CertificateSummary,
   CryptoViewerOptions,
+  OFDViewerOptions,
   SupersamplePreset,
   ExportOfdOptions,
   ExportOfdResult,
@@ -52,6 +54,8 @@ const OBSERVED_ATTRIBUTES = [
   'font-default',
   'font-supplementary',
   'supersample',
+  'cache-page-window',
+  'cache-image-bytes',
 ] as const;
 
 /** 自定义元素标签名。 */
@@ -103,6 +107,9 @@ export class OFDViewerElement extends HTMLElement {
   /** 字体配置；创建实例时读取，实例存在后修改不重建。 */
   private fontValue: ViewerFontOptions | undefined;
 
+  /** 引擎缓存配置；创建实例时读取，实例存在后修改不重建。 */
+  private cacheValue: Partial<CacheOptions> | undefined;
+
   /** 取消核心事件订阅。 */
   private unbindEvents: (() => void) | null = null;
 
@@ -152,6 +159,15 @@ export class OFDViewerElement extends HTMLElement {
     this.fontValue = value;
   }
 
+  /** 引擎缓存配置；实例创建前设置生效。 */
+  get cache(): Partial<CacheOptions> | undefined {
+    return this.cacheValue;
+  }
+
+  set cache(value: Partial<CacheOptions> | undefined) {
+    this.cacheValue = value;
+  }
+
   /** 当前复杂来源 property；未设置时为 null。 */
   get source(): ViewerSource | null {
     return this.sourceValue;
@@ -197,7 +213,9 @@ export class OFDViewerElement extends HTMLElement {
       name === 'font-default' ||
       name === 'font-supplementary' ||
       name === 'supersample' ||
-      name === 'layer-panel'
+      name === 'layer-panel' ||
+      name === 'cache-page-window' ||
+      name === 'cache-image-bytes'
     ) {
       this.destroyViewer();
       this.ensureViewer();
@@ -391,8 +409,11 @@ export class OFDViewerElement extends HTMLElement {
     const locale = this.getAttribute('locale');
     const sidebar = readSidebarAttribute(this);
     const fonts = this.resolveFonts();
+    const cache = this.resolveCache();
     const supersample = readSupersampleAttribute(this);
     const layerPanel = readLayerPanelOptions(this);
+    const cacheOptions: { cache?: Partial<CacheOptions> } = {};
+    if (cache !== undefined) cacheOptions.cache = cache;
     this.instance = new OFDViewer({
       container: this,
       // 文档声明（VPreferences/Permissions）默认全部应用，不提供属性开关。
@@ -409,6 +430,7 @@ export class OFDViewerElement extends HTMLElement {
       ...(fonts === undefined ? {} : { fonts }),
       ...(supersample === undefined ? {} : { supersample }),
       ...(layerPanel === undefined ? {} : { layerPanel }),
+      ...cacheOptions,
     });
     // 省略来源且页面无查询参数时 ready 会拒绝；错误卡已由核心展示，这里避免
     // 未处理的 Promise rejection。
@@ -451,6 +473,24 @@ export class OFDViewerElement extends HTMLElement {
       ...(defaults === undefined ? {} : { default: defaults }),
       ...(supplementary === undefined ? {} : { supplementary }),
     };
+  }
+
+  /**
+   * 合并 `cache` property 与缓存简写属性。
+   *
+   * 属性优先于 property 的同名项；没有任何配置时返回 undefined，保持引擎默认值。
+   *
+   * @returns 缓存配置。
+   */
+  private resolveCache(): Partial<CacheOptions> | undefined {
+    const pageWindow = readNumber(this.getAttribute('cache-page-window'));
+    const imageBytes = readNumber(this.getAttribute('cache-image-bytes'));
+    const base = this.cacheValue;
+    if (pageWindow === undefined && imageBytes === undefined) return base;
+    const merged: Partial<CacheOptions> = { ...base };
+    if (pageWindow !== undefined) merged.pageWindow = pageWindow;
+    if (imageBytes !== undefined) merged.imageBytes = imageBytes;
+    return merged;
   }
 
   /** 打开来源；未连接时等待连接后由 `ensureViewer` 读取。 */

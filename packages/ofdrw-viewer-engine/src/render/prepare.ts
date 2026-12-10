@@ -6,7 +6,7 @@
  */
 
 import type { DisplayList } from '../common/display-list';
-import type { Box, DecodedImage, ImageDataLike, PaintSpec } from '../common/types';
+import type { Box, DecodedImage, ImageDataLike, ImageDecodeTarget, PaintSpec } from '../common/types';
 import type { CanvasRenderingContext2DLike, Renderer } from '../renderer/types';
 import type { DeferredImagePlan } from './object';
 import type { ResolvedFont } from '../font/types';
@@ -31,7 +31,7 @@ import type { PageResourceScope } from '../resource/types';
 import type { ResolvedStyle } from '../style/types';
 import type { PaintBinder } from './paint';
 import type { WarningHandler } from '../warnings';
-import { OFDError } from '../errors';
+import { OFDError, isOFDError } from '../errors';
 import { IDENTITY_MATRIX, normalizeBox } from '../common/matrix';
 import { createDefaultStyle } from '../style/defaults';
 import { DrawParamGraph } from '../style/draw-param';
@@ -52,6 +52,22 @@ import { buildAnnotationBlocks } from './annotation';
 
 /** 独立块最大递归深度（与 T6a 一致）。 */
 const MAX_BLOCK_DEPTH = 16;
+
+/**
+ * 判断错误是否为取消/关闭。
+ *
+ * 这类错误必须上抛，不能降级为 warning：快速滚动时旧页渲染被取消属于正常流程，
+ * 误报成“图片解码失败”会污染控制台并误导宿主。
+ *
+ * @param error 原始错误。
+ * @returns 取消/关闭时返回 true。
+ */
+function isCancellation(error: unknown): boolean {
+  return isOFDError(error) && (error.code === 'OFD_ABORTED' || error.code === 'OFD_CLOSED');
+}
+
+/** 图片解码目标尺寸的安全系数：抵消复合对象/父级变换未计入的缩放。 */
+const IMAGE_TARGET_SAFETY = 1.25;
 
 /** 底纹 cell 的显示列表缓存；绘制期由 pattern-aware binder 取用。 */
 const PATTERN_TILES = new WeakMap<PageBlock, DisplayList>();
@@ -76,9 +92,10 @@ export interface PreparePageLoader {
    * 解码一个图片资源。
    *
    * @param resource 图片资源元数据（含包内 mediaFile 与格式）。
+   * @param target 显示尺寸目标，设备像素；提供时按该尺寸降采样解码。
    * @returns 解码后的图片；失败时抛错，由 prepare 捕获并 warning 后跳过。
    */
-  decodeImage(resource: ImageResource): Promise<DecodedImage>;
+  decodeImage(resource: ImageResource, target?: ImageDecodeTarget): Promise<DecodedImage>;
   /**
    * 解码一个模板页。
    *
@@ -223,14 +240,16 @@ export async function preparePage(input: PreparePageInput): Promise<PreparedPage
   const templateResults = await Promise.allSettled(
     page.templates.map((ref) => loader.loadTemplatePage(ref)),
   );
-  templateResults.forEach((result, index) => {
+  for (let index = 0; index < templateResults.length; index += 1) {
+    const result = templateResults[index];
     if (result.status === 'fulfilled') {
       templates.push(result.value);
-    } else {
-      const ref = page.templates[index];
-      warn('W_UNSUPPORTED_PAINT', `模板页 ${ref?.id ?? index} 加载失败，已跳过`, ref?.id);
+      continue;
     }
-  });
+    if (isCancellation(result.reason)) throw result.reason;
+    const ref = page.templates[index];
+    warn('W_UNSUPPORTED_PAINT', `模板页 ${ref?.id ?? index} 加载失败，已跳过`, ref?.id);
+  }
   throwIfAborted();
 
   let annotations: readonly Annotation[] = [];
@@ -238,6 +257,7 @@ export async function preparePage(input: PreparePageInput): Promise<PreparedPage
     try {
       annotations = await loader.loadAnnotations(page);
     } catch (error) {
+      if (isCancellation(error)) throw error;
       warn(
         'W_ANNOT_EMPTY',
         `注释文件 ${page.annotationFile} 加载失败：${error instanceof Error ? error.message : String(error)}`,
@@ -271,6 +291,9 @@ export async function preparePage(input: PreparePageInput): Promise<PreparedPage
 
   const fonts = new Map<ResourceId, FontResource>();
   const images = new Map<ResourceId, ImageResource>();
+  /** 图片资源 ID → 显示尺寸目标（设备像素）；同一资源取最大引用尺寸。 */
+  const imageTargets = new Map<ResourceId, { width: number; height: number }>();
+  const targetDpi = input.dpi ?? 96;
   const patterns: Pattern[] = [];
   const patternCells = new WeakSet<PageBlock>();
   const activeComposites = new Set<ResourceId>();
@@ -288,6 +311,26 @@ export async function preparePage(input: PreparePageInput): Promise<PreparedPage
     const image = resources.getImage(id);
     if (image) images.set(id, image);
     else warn('W_IMAGE_DECODE', `图片资源 ${id} 不存在`, id);
+  };
+  /**
+   * 记录图片对象在页面上的目标像素尺寸。
+   *
+   * 图片局部空间是单位正方形，显示尺寸由 CTM 决定；未提供 CTM 时退回 Boundary。
+   * 复合对象内部的父级变换未在此累积，用安全系数抵消。
+   */
+  const noteImageTarget = (object: ImageObject): void => {
+    const ctm = object.ctm;
+    const scaleX = ctm ? Math.hypot(ctm[0], ctm[1]) : Math.abs(object.boundary.w);
+    const scaleY = ctm ? Math.hypot(ctm[2], ctm[3]) : Math.abs(object.boundary.h);
+    const width = Math.max(1, (scaleX * targetDpi * IMAGE_TARGET_SAFETY) / 25.4);
+    const height = Math.max(1, (scaleY * targetDpi * IMAGE_TARGET_SAFETY) / 25.4);
+    for (const id of [object.resourceId, object.substitution, object.imageMask]) {
+      if (!id) continue;
+      const existing = imageTargets.get(id);
+      if (!existing || existing.width * existing.height < width * height) {
+        imageTargets.set(id, { width, height });
+      }
+    }
   };
   const addPaint = (paint: import('../model/types').Paint | undefined): void => {
     if (!paint || paint.type !== 'pattern') return;
@@ -324,6 +367,7 @@ export async function preparePage(input: PreparePageInput): Promise<PreparedPage
           addImage(child.resourceId);
           if (child.substitution) addImage(child.substitution);
           if (child.imageMask) addImage(child.imageMask);
+          noteImageTarget(child);
           addDrawParam(child.drawParam);
           break;
         case 'path':
@@ -377,7 +421,7 @@ export async function preparePage(input: PreparePageInput): Promise<PreparedPage
 
   const [loadedFonts, loadedImages] = await Promise.all([
     loadFontsSafely(loader, [...fonts.values()], warn),
-    loadImagesSafely(loader, [...images.values()], warn),
+    loadImagesSafely(loader, [...images.values()], warn, imageTargets),
   ]);
   throwIfAborted();
 
@@ -678,6 +722,7 @@ async function decodeSignatureStampsSafely(
     try {
       image = await loader.decodeSeal(source.seal);
     } catch (error) {
+      if (isCancellation(error)) throw error;
       warn(
         'W_IMAGE_DECODE',
         `签章戳记 ${blockId} 印章解码失败：${error instanceof Error ? error.message : String(error)}`,
@@ -998,6 +1043,7 @@ async function loadFontsSafely(
   try {
     return await loader.loadFontFaces(resources);
   } catch (error) {
+    if (isCancellation(error)) throw error;
     warn(
       'W_FONT_MISSING',
       `字体批量加载失败：${error instanceof Error ? error.message : String(error)}`,
@@ -1012,26 +1058,32 @@ async function loadFontsSafely(
  * @param loader 准备阶段加载器。
  * @param resources 去重后的图片资源。
  * @param warn warning 回调。
+ * @param targets 图片资源 ID → 显示尺寸目标，设备像素。
  * @returns 图片资源 ID → 解码结果。
  */
 async function loadImagesSafely(
   loader: PreparePageLoader,
   resources: readonly ImageResource[],
   warn: (code: string, message: string, objectId?: ResourceId) => void,
+  targets?: ReadonlyMap<ResourceId, ImageDecodeTarget>,
 ): Promise<ReadonlyMap<ResourceId, DecodedImage>> {
   const result = new Map<ResourceId, DecodedImage>();
   const settled = await Promise.allSettled(
-    resources.map(async (resource) => ({ resource, image: await loader.decodeImage(resource) })),
+    resources.map(async (resource) => ({
+      resource,
+      image: await loader.decodeImage(resource, targets?.get(resource.id)),
+    })),
   );
   for (const item of settled) {
     if (item.status === 'fulfilled') {
       result.set(item.value.resource.id, item.value.image);
-    } else {
-      warn(
-        'W_IMAGE_DECODE',
-        `图片解码失败：${item.reason instanceof Error ? item.reason.message : String(item.reason)}`,
-      );
+      continue;
     }
+    if (isCancellation(item.reason)) throw item.reason;
+    warn(
+      'W_IMAGE_DECODE',
+      `图片解码失败：${item.reason instanceof Error ? item.reason.message : String(item.reason)}`,
+    );
   }
   return result;
 }

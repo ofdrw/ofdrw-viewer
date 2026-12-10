@@ -14,6 +14,7 @@ import type { FeatureDisplay, ViewerFeatures } from './features';
 import { resolveLayoutConfig, type LayoutConfig } from './page-layout';
 import type { DocumentPolicyOptions, ResolvedDocumentPolicyOptions } from './document/policy';
 import { resolveDocumentPolicyOptions } from './document/policy';
+import type { CacheOptions } from '@ofdrw/ofdrw-viewer-engine';
 import type { DiagnosticLevel } from './diagnostics';
 import type { ViewerFontOptions } from './font';
 import {
@@ -389,6 +390,13 @@ export interface OFDViewerOptions {
    * 超限时先降级为 item 级 span，仍超限则截断并发出文字层告警，不崩溃。
    */
   readonly textLayerMaxSpans?: number;
+  /**
+   * 引擎缓存配置；透传给 `OFDDocument.open({ cache })`。
+   *
+   * 常用项：`pageWindow`（页面资源窗口，默认 5，`0` 不限制）、`imageBytes`
+   *（解码图片预算）、`xmlBytes`/`fontBytes`。省略时使用引擎默认值。
+   */
+  readonly cache?: Partial<CacheOptions>;
   /** 同时渲染页数；默认桌面 2、移动 1。 */
   readonly renderConcurrency?: number;
   /** 是否把页码/缩放/旋转写入 URL hash；默认 false。 */
@@ -487,6 +495,8 @@ export interface ResolvedViewerOptions {
   readonly crypto?: CryptoViewerOptions;
   /** 原样透传的字体配置；未提供时为 undefined，行为与未引入 `fonts` 时一致。 */
   readonly fonts?: ViewerFontOptions;
+  /** 原样透传的引擎缓存配置。 */
+  readonly cache?: Partial<CacheOptions>;
   /** 已解析的图层侧栏配置（六项齐全的默认可见性）。 */
   readonly layerPanel: ResolvedLayerPanelOptions;
   /** 已解析的动作执行选项。 */
@@ -575,6 +585,7 @@ export function resolveViewerOptions(
     onError: options.onError,
     crypto: options.crypto,
     fonts: options.fonts,
+    cache: options.cache,
     layerPanel: resolveLayerPanelOptions(options.layerPanel),
     documentPolicy: resolveDocumentPolicyOptions(options.documentPolicy),
     actions: resolveViewerActionsOptions(options.actions),

@@ -6,8 +6,14 @@
  * `preparePage`（异步 I/O）与 `drawPage`（同步绘制）完成渲染。
  *
  * 缓存与生命周期：
- * - XML / 字体字节 / 解码图片 / 页面模型分别按 `CacheOptions` 预算 LRU；
- * - 同 key 的加载用 `Map<key, Promise>` 去重，避免并发重复解析；
+ * - XML 读取与解析由 `XmlStore` 管理；字体字节按 `CacheOptions` 预算 LRU；
+ * - 页面数据（页模型、页尺寸、模板页、资源索引、注释）由 `PageLoader` 生产，
+ *   并发调用共享一次加载；结果缓存由本文档写入 `PageStore`；
+ * - 页面资源（模型、图片、prepare bundle、文本 mm）
+ *   由 `PageStore` 统一管理：按页归属、按页释放，图片预算只做软上限，
+ *   不淘汰当前页/相邻页正在使用的图片；
+ * - 同一 Canvas 串行、活动任务追踪与关闭取消由 `RenderScheduler` 管理；
+ * - 同 key 的加载用 `SharedLoad` 去重，避免并发重复解析；
  * - 同一 Canvas 的渲染通过 Promise 链串行，不同 Canvas 互不阻塞；
  * - 所有包内内容都经 `VirtualContainer` 读取（默认 ZIP 容器或宿主注入的明文容器）；
  * - `close()` 幂等：先中止渲染/读取并等待，再关闭自有容器，最后释放渲染器、
@@ -18,40 +24,28 @@ import type { FontInput, FontProvider } from '../platform/font-provider';
 import type { FontAliasTable } from '../font/aliases';
 import type { ImageDecoderPlugin } from '../platform/image-decoder';
 import type { VirtualContainer } from '../platform/virtual-container';
-import type { Box, DecodedImage, Viewport } from '../common/types';
+import type { DecodedImage, ImageDecodeTarget, Viewport } from '../common/types';
 import type {
   ActionEvent,
   ActionInfo,
   ActionOwner,
-  Annotation,
-  AttachmentModel,
-  ColorSpaceDef,
   DocumentModel,
   DocInfo,
-  FontResource,
   ImageResource,
   MediaResource,
   PageModel,
-  PageSize,
   ResourceId,
   SealImage,
-  SignatureBundle,
-  SignatureModel,
   TemplateRef,
 } from '../model/types';
-import type { DocumentResourceIndex, PageResourceScope, ResourceIndex } from '../resource/types';
+import type { DocumentResourceIndex, PageResourceScope } from '../resource/types';
 import type { Canvas2DLike, CanvasRenderingContext2DLike, Renderer } from '../renderer/types';
 import type { OFDWarning, WarningCollector } from '../warnings';
 import type {
   CacheOptions,
-  CanvasImageEncodeSource,
   EncodeImage,
   OFDOpenFromContainerOptions,
   OFDOpenOptions,
-  PageImageExportOptions,
-  PageImageFormat,
-  PageImageMime,
-  PageImageResult,
   PageRenderParameters,
   ResourceLimits,
 } from './types';
@@ -83,68 +77,63 @@ import type {
   OfdPackageInfo,
   PagePrepareOptions,
   SignatureEntryInfo,
-  SignatureStampInfo,
   SignedValueFile,
   TextContent,
   TextContentOptions,
 } from './ui-types';
-import type { ResolvedFont } from '../font/types';
 import type { OfdRootInfo } from '../model/decode';
 import type { PageAreaCandidate } from '../model/page-area';
-import { decodePageAreaXml } from '../model/page-info';
 import type { PageAreaInfo } from '../model/page-info';
 
 import { DEFAULT_CACHE_OPTIONS, DEFAULT_RESOURCE_LIMITS } from './types';
 import { OFDPage as OFDPageClass } from './page';
 import { OFDEventBus as OFDEventBusClass, OFDInternalEventDispatcher } from './events';
 import { combineAbortSignals, createAbortError, throwIfAborted, wrapError } from './render-task';
-import { DEFAULT_DPI, getPageViewport } from './viewport';
+import { SharedLoad, waitForAbort } from './shared-load';
+import { PageStore } from './page-store';
+import { PageLoader } from './page-loader';
+import { TextBuilder, textCacheKey } from './text-builder';
+import type { TextBuildConfig } from './text-builder';
+import { AttachmentService } from './attachment-service';
+import { MediaService } from './media-service';
+import { SignatureService, VectorSealError } from './signature-service';
+import { ActionService } from './action-service';
+import { ExportService } from './export-service';
+import { FontService } from './font-service';
+import type { FontServiceOptions } from './font-service';
+import type { ExportServiceOptions } from './export-service';
+import { ImageLoader, closeDecodedImage, imageKeyOf } from './image-loader';
+import type { ImageCacheKey, PageEntry, ReadEntryPort } from './ports';
+import { RenderScheduler } from './render-scheduler';
+import { XmlStore } from './xml-store';
+import { DEFAULT_DPI } from './viewport';
 import { openZipVirtualContainer } from './container';
 import {
   createWarningCollector,
   createDocumentWarningHandler,
   createPageWarningHandler,
 } from './warnings';
-import { DisposableLruCache } from './cache';
 import { isOFDError, OFDError, toOFDError } from '../errors';
 import { dirnameOf } from '../container/path';
 import { normalizeResourceId } from '../model/ids';
 import { parseXml } from '../xml/parser';
 import type { XmlNode } from '../xml/types';
 import {
-  decodeAnnotations,
   decodeAnnotationsIndex,
   decodeDocument,
   decodeOfdRoot,
-  decodePageContent,
   decodePageResources,
 } from '../model/decode';
-import { resolvePageArea, applyPageArea, isValidPageArea } from '../model/page-area';
-import { decodeAttachments } from '../model/attachments';
 import { decodeActions } from '../model/action-decode';
-import { collectPageActionGeometries } from './geometry';
 import type { ActionGeometryEntry } from './geometry';
-import type { ActionDecodeContext } from '../model/action-decode';
 import { buildPageIndex } from '../model/navigation';
-import {
-  decodeSignature,
-  decodeSignatureBundle,
-  decodeSignaturesIndex,
-  signatureIndexCandidates,
-} from '../model/signature';
+import { signatureIndexCandidates } from '../model/signature';
 import {
   buildDocumentResourceIndex,
   ResourceStore,
-  resourceSetToIndex,
 } from '../resource/store';
 import type { ResourceDefinitionSet } from '../model/types';
 import { FontLibrary } from '../font/provider';
-import {
-  detectImageFormat,
-  isWithinImagePixelLimit,
-  readImageSize,
-  resolveImageDecoder,
-} from '../image/format';
 import { H5Canvas2DRenderer, H5CanvasFactory } from '../renderer/canvas2d';
 import { preparePage } from '../render/prepare';
 import type {
@@ -153,8 +142,7 @@ import type {
   SignatureStampSource,
 } from '../render/prepare';
 import { drawPage } from '../render/page';
-import { collectTextPageMm, toTextPagePx } from '../render/text-content';
-import type { TextPageMm } from '../render/text-content';
+import { toTextPagePx } from '../render/text-content';
 import { resolveContentFilter } from '../render/content-filter';
 import type { PageContentFilter } from '../render/content-filter';
 
@@ -170,55 +158,8 @@ const DEFAULT_TEXT_MAX_ITEMS = 20_000;
 /** 文本内容默认字符上限。 */
 const DEFAULT_TEXT_MAX_CHARS = 500_000;
 
-/** 页面图片导出默认 DPI。 */
-const DEFAULT_EXPORT_DPI = 96;
 
-/** 页面图片导出 JPEG/WebP 默认质量。 */
-const DEFAULT_EXPORT_QUALITY = 0.92;
 
-/** 页面级运行时：模型、资源作用域与按引用顺序解码的模板页。 */
-interface PageEntry {
-  /** 页面模型；`area`/`size` 已按回退链解析。 */
-  model: PageModel;
-  /** 页级资源作用域（页 → 模板 → 文档）。 */
-  resources: PageResourceScope;
-  /** 按 `page.templates` 引用顺序成功解码的模板页。 */
-  templates: PageModel[];
-  /** 页级动作（`Page.xml` 的 `Actions`）；无动作时为空数组。 */
-  actions: readonly ActionInfo[];
-  /** 图元动作：图元 ID 键 → 动作；无 ID 图元按其页内路径登记在 `pathActions`。 */
-  objectActions: ReadonlyMap<ResourceId, readonly ActionInfo[]>;
-  /** 无 ID 图元的动作：页内嵌套路径（`"0.2"`）→ 动作。 */
-  pathActions: ReadonlyMap<string, readonly ActionInfo[]>;
-}
-
-/** 文本 mm 缓存的规范化配置；不含 dpi。 */
-interface TextBuildConfig {
-  layerOrder: 'document' | 'type';
-  includeChars: boolean;
-  includeAnnotations: boolean;
-  includeInvisible: boolean;
-  maxTextItems: number;
-  maxTextChars: number;
-  /**
-   * 本次文本收集的内容过滤配置；不传表示全部绘制。
-   *
-   * 不做文档级默认、不与打开选项合并，每次调用独立。
-   */
-  contentFilter?: PageContentFilter;
-  /** 规范化后的过滤稳定签名；过滤不同的文本结果不能复用同一缓存。 */
-  contentFilterKey: string;
-}
-
-/** 进行中的文本构建；多个调用方共享同一 promise。 */
-interface TextPending {
-  /** 共享构建结果（mm）。 */
-  promise: Promise<TextPageMm>;
-  /** 无 waiter 时取消构建。 */
-  controller: AbortController;
-  /** 当前等待方数量。 */
-  waiters: number;
-}
 
 /** XML 缓存条目；同时记录估算字节数用于预算淘汰。 */
 interface XmlCacheEntry {
@@ -328,77 +269,6 @@ async function readRequiredXmlEntry(
 }
 
 /**
- * 校验解码结果尺寸与像素上限。
- *
- * @param decoded 解码结果。
- * @param maxPixels 单图像素上限。
- * @param format 图片格式。
- * @returns 原解码结果。
- * @throws OFDError 尺寸非法或超限时。
- */
-function assertDecodedImage(decoded: DecodedImage, maxPixels: number, format: string): DecodedImage {
-  const { width, height } = decoded;
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    throw new OFDError('OFD_IMAGE_DECODE', `${format} 图片解码结果尺寸非法：${width} × ${height}`);
-  }
-  if (!isWithinImagePixelLimit(width, height, maxPixels)) {
-    throw new OFDError(
-      'OFD_LIMIT_EXCEEDED',
-      `${format} 图片 ${width}×${height} 超过像素上限 ${maxPixels}`,
-    );
-  }
-  return decoded;
-}
-
-/** 浏览器 HTMLImageElement 的最小结构。 */
-interface BrowserImageElement {
-  naturalWidth: number;
-  naturalHeight: number;
-  width: number;
-  height: number;
-  src: string;
-  onload: (() => void) | null;
-  onerror: ((event?: unknown) => void) | null;
-}
-
-/** 浏览器原生图片解码所需的最小全局接口。 */
-interface BrowserImageGlobals {
-  createImageBitmap?: (source: Blob) => Promise<{
-    width: number;
-    height: number;
-  }>;
-  document?: {
-    createElement(tag: 'img'): BrowserImageElement;
-  };
-  Image?: new () => BrowserImageElement;
-  URL?: {
-    createObjectURL(blob: Blob): string;
-    revokeObjectURL(url: string): void;
-  };
-}
-
-/** 图片格式到 MIME 类型。 */
-function mimeTypeOf(format: string): string {
-  switch (format.toLowerCase()) {
-    case 'png':
-      return 'image/png';
-    case 'jpeg':
-      return 'image/jpeg';
-    case 'webp':
-      return 'image/webp';
-    case 'gif':
-      return 'image/gif';
-    case 'bmp':
-      return 'image/bmp';
-    default:
-      return 'application/octet-stream';
-  }
-}
-
-/** 浏览器原生可解码的格式（无宿主插件时的兜底）。 */
-const BROWSER_NATIVE_FORMATS: ReadonlySet<string> = new Set(['png', 'jpeg', 'webp', 'gif', 'bmp']);
-
-/**
  * 已打开的 OFD 文档。
  *
  * 生命周期：`OFDDocument.open()` → `getPage()` → `close()`；`close()` 可重复调用，
@@ -434,7 +304,8 @@ export class OFDDocument {
   private readonly layerOrder: 'document' | 'type';
   private readonly resourceStore: ResourceStore;
   private readonly documentResources: DocumentResourceIndex;
-  private readonly fontLibrary: FontLibrary;
+  /** 字体领域服务：清单、内嵌字体加载与字体面解析。 */
+  private readonly fontService: FontService;
   private readonly documentWarningHandler: (warning: OFDWarning) => void;
   /** Signs/Signatures.xml 包内路径；无签章索引时 undefined，loader 不注册签章方法。 */
   private readonly signatureIndexPath: string | undefined;
@@ -442,10 +313,8 @@ export class OFDDocument {
   private readonly annotationsIndexError: string | undefined;
   /** 宿主临时画布工厂；未注入时矢量章使用浏览器默认工厂。 */
   private readonly createCanvas: ((width: number, height: number) => Canvas2DLike) | undefined;
-  /** 文档级导出画布工厂；严格使用 `OFDOpenOptions.createCanvas`。 */
-  private readonly exportCanvas: ((width: number, height: number) => Canvas2DLike) | undefined;
-  /** 页面图片编码钩子；未注入时使用浏览器 Canvas 原生编码。 */
-  private readonly encodeImage: EncodeImage | undefined;
+  /** 导出领域服务：整页图片导出与编码。 */
+  private readonly exportService: ExportService;
   /** 宿主字体提供者；供矢量章嵌套文档继承。 */
   private readonly fontProvider: FontProvider | undefined;
   /** 宿主导入的默认字体；供矢量章嵌套文档继承。 */
@@ -457,70 +326,38 @@ export class OFDDocument {
   /** 是否允许加载签章；矢量章嵌套文档关闭，避免递归。 */
   private signatureLoading = true;
 
-  /** 已解析 XML 的 LRU（键：包内路径）。 */
-  private readonly xmlCache: DisposableLruCache<string, XmlCacheEntry>;
-  /** 并发 XML 读取去重。 */
-  private readonly xmlPending = new Map<string, SharedLoad<XmlNode>>();
-  /** 字体字节 LRU。 */
-  private readonly fontBytesCache: DisposableLruCache<string, Uint8Array>;
-  /** 并发字体读取去重。 */
-  private readonly fontBytesPending = new Map<string, SharedLoad<Uint8Array>>();
-  /** 解码图片 LRU；淘汰/关闭时释放 ImageBitmap。 */
-  private readonly imageCache: DisposableLruCache<string, DecodedImage>;
-  /** 并发图片解码去重。 */
+  /** XML 读取与解析缓存。 */
+  private readonly xml: XmlStore;
+  /** 页面资源：模型、图片、prepare bundle、模板/资源索引/注释。 */
+  private readonly pages: PageStore;
+  /** 页面数据加载：页模型、页尺寸、模板页、资源索引与注释。 */
+  private readonly pageLoader: PageLoader;
+  /** 图片解码：按显示尺寸读取/解码并给出缓存键。 */
+  private readonly imageLoader: ImageLoader;
+  /** 并发图片解码去重（键：页索引 + 图片缓存键）。 */
   private readonly imagePending = new Map<string, SharedLoad<DecodedImage>>();
-  /** 页面模型缓存；值包含资源作用域，条目数受 `cache.pageModels` 限制。 */
-  private readonly pageCache: DisposableLruCache<number, SharedLoad<PageEntry>>;
-  /** 并发页面加载去重。 */
-  private readonly pagePending = new Map<number, SharedLoad<PageEntry>>();
-  /** getPageInfos 页尺寸缓存；按页索引。 */
-  private readonly pageInfoCache = new Map<number, PageInfo>();
-  /** getPageInfos 并发去重。 */
-  private readonly pageInfoPending = new Map<number, SharedLoad<PageInfo>>();
-  /** 模板页 Area 缓存（键：Content.xml 包内路径）；只用于页尺寸回退。 */
-  private readonly templateAreaCache = new Map<string, SharedLoad<Box | undefined>>();
-  /** prepare 已完成的 bundle；当前每页保留一个 DPI。 */
-  private readonly preparedBundles = new Map<number, { dpi: number; bundle: PreparedPageBundle }>();
+  /** 文本数据构建：mm 布局收集与并发共享。 */
+  private readonly textBuilder: TextBuilder;
   /** prepare 并发去重。 */
   private readonly preparePending = new Map<number, Promise<PreparedPageBundle>>();
-  /** 文本 mm 缓存；按配置/页索引 LRU，不含 dpi。 */
-  private readonly textCache: DisposableLruCache<string, TextPageMm>;
-  /** 文本构建并发去重。 */
-  private readonly textPending = new Map<string, TextPending>();
-  /** 模板页模型缓存（键：Content.xml 包内路径）。 */
-  private readonly templateCache = new Map<string, SharedLoad<PageModel>>();
-  /** 页资源索引缓存（键：资源 XML 包内路径）。 */
-  private readonly resourceIndexCache = new Map<string, SharedLoad<ResourceIndex>>();
-  /** 注释文件缓存（键：PageAnnot 包内路径）。 */
-  private readonly annotationCache = new Map<string, SharedLoad<readonly Annotation[]>>();
-  /** 文档级签章集合缓存；无 Signatures.xml 时为已解析的 undefined。 */
-  private signatureBundlePromise: SharedLoad<SignatureBundle | undefined> | undefined;
-  /** 公开签章 XML 条目缓存；只含 XML 元数据，不读取 Seal/SignedValue。 */
-  private signatureEntriesCache: readonly SignatureEntryInfo[] | undefined;
-  /** 公开签章条目并发加载去重。 */
-  private signatureEntriesPending: SharedLoad<readonly SignatureEntryInfo[]> | undefined;
-  /** 按 SealImage.cacheKey（缺省实例）缓存印章解码结果，避免骑缝章逐页重复解码。 */
-  private readonly signatureSealPromises = new Map<string | SealImage, Promise<DecodedImage>>();
-  /** 本文档解码出的印章图片，关闭时释放 ImageBitmap。 */
-  private readonly signatureSealImages = new Set<DecodedImage>();
-  /** Attachments.xml 解码结果缓存；无附件时为已解析的空数组。 */
-  private mediaResourcesCache: readonly MediaResource[] | undefined;
+  /** 签章领域服务：索引、SignedValue 与位图 Seal。 */
+  private readonly signatureService: SignatureService;
+  /** 动作领域服务：动作/几何查询。 */
+  private readonly actionService: ActionService;
+  /** 矢量章（OFD/zip Seal）解码缓存；按 SealImage.cacheKey（缺省实例）去重。 */
+  private readonly vectorSealPromises = new Map<string | SealImage, Promise<DecodedImage>>();
+  /** 本文档解码出的矢量章图片，关闭时释放画布。 */
+  private readonly vectorSealImages = new Set<DecodedImage>();
+  /** 附件领域服务：索引、元信息与内容读取。 */
+  private readonly attachmentService: AttachmentService;
+  /** 音视频领域服务：索引查询、页作用域解析与内容读取。 */
+  private readonly mediaService: MediaService;
 
   /** 页 ID → 页索引映射；动作 `Goto/Dest@PageID` 解析使用。 */
   private readonly pageIdIndex: ReadonlyMap<ResourceId, number>;
 
-  private attachmentsCache: readonly AttachmentModel[] | undefined;
-  /** 公开附件元信息缓存；与 attachmentsCache 对应。 */
-  private attachmentsInfoCache: readonly AttachmentInfo[] | undefined;
-  /** 公开附件并发加载去重。 */
-  private attachmentsPending: SharedLoad<readonly AttachmentModel[]> | undefined;
-
-  /** 每个 Canvas 的渲染 Promise 链；同一 Canvas 串行。 */
-  private readonly canvasChains = new WeakMap<Canvas2DLike, Promise<void>>();
-  /** 进行中的渲染/导出 promise（close 时等待）。 */
-  private readonly activeRuns = new Set<Promise<unknown>>();
-  /** 进行中渲染的内部取消器（close 时中止）。 */
-  private readonly activeControllers = new Set<AbortController>();
+  /** 渲染调度：同一 Canvas 串行与活动任务追踪。 */
+  private readonly scheduler = new RenderScheduler();
   /** 文档级取消器；close 时中止，供所有渲染合并。 */
   private readonly closeController = new AbortController();
 
@@ -545,53 +382,142 @@ export class OFDDocument {
     this.layerOrder = init.layerOrder;
     this.documentResources = init.documentResources;
     this.resourceStore = new ResourceStore(init.documentResources);
-    this.fontLibrary = init.fontLibrary;
     this.documentWarningHandler = createDocumentWarningHandler(init.warnings);
     this.signatureIndexPath = init.signatureIndexPath;
     this.annotationsIndexError = init.annotationsIndexError;
     this.createCanvas = init.createCanvas;
-    this.exportCanvas = init.exportCanvas;
-    this.encodeImage = init.encodeImage;
     this.fontProvider = init.fontProvider;
     this.defaultFonts = init.defaultFonts;
     this.supplementaryFonts = init.supplementaryFonts;
     this.fontAliases = init.aliases;
     this.pageCount = init.document.pageCount;
     this.pageIdIndex = buildPageIndex(init.document.pages.map((page) => page.id));
-    this.xmlCache = new DisposableLruCache<string, XmlCacheEntry>({
+    this.xml = new XmlStore({
+      read: (path, onWarning, signal) =>
+        this.containerOrThrow().read(path, {
+          maxBytes: init.limits.maxXmlBytes,
+          onWarning,
+          signal,
+        }),
+      closeSignal: this.closeController.signal,
       maxBytes: init.cacheOptions.xmlBytes,
-      sizeOf: (entry) => entry.bytes,
     });
-    this.fontBytesCache = new DisposableLruCache<string, Uint8Array>({
-      maxBytes: init.cacheOptions.fontBytes,
-      sizeOf: (bytes) => bytes.byteLength,
+    const entries: ReadEntryPort = {
+      read: (path, onWarning, signal) =>
+        this.containerOrThrow().read(path, {
+          maxBytes: init.limits.maxEntryBytes,
+          onWarning,
+          signal,
+        }),
+      has: (path) => this.containerOrThrow().has(path),
+      stat: (path) => this.containerOrThrow().stat(path),
+      readUpTo: (path, maxBytes, onWarning, signal) =>
+        this.containerOrThrow().read(path, { maxBytes, onWarning, signal }),
+    };
+    this.imageLoader = new ImageLoader({
+      entries,
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      decoders: init.imageDecoders,
+      ...(init.createCanvas ? { createCanvas: init.createCanvas } : {}),
     });
-    this.imageCache = new DisposableLruCache<string, DecodedImage>({
-      maxBytes: init.cacheOptions.imageBytes,
-      sizeOf: (image) => image.width * image.height * 4,
-      dispose: (image) => {
-        const close = (image.data as { close?: () => void }).close;
-        if (typeof close === 'function') {
-          try {
-            close.call(image.data);
-          } catch {
-            // ImageBitmap.close 失败不影响关闭流程。
-          }
-        }
+    this.pages = new PageStore({
+      pageWindow: init.cacheOptions.pageWindow,
+      imageBytes: init.cacheOptions.imageBytes,
+    });
+    this.textBuilder = new TextBuilder({
+      entryProvider: { getEntry: (pageIndex, signal) => this.getPageEntry(pageIndex, signal) },
+      warnings: init.warnings,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      getBundle: (pageIndex) => this.pages.getBundle(pageIndex),
+      createLoader: (signal, pageIndex) => this.createLoader(signal, pageIndex),
+      strictImageCtm: init.strictImageCtm,
+      onTrack: (promise) => this.scheduler.track(promise),
+    });
+    this.pageLoader = new PageLoader({
+      document: init.document,
+      entries,
+      xml: this.xml,
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      resourceStore: this.resourceStore,
+      documentResources: init.documentResources,
+      annotationsIndexError: init.annotationsIndexError,
+      onPageActions: (pageIndex, count) => {
+        this.dispatcher.emit('action:page:end', { pageIndex, count });
       },
     });
-    this.pageCache = new DisposableLruCache<number, SharedLoad<PageEntry>>({
-      maxEntries: init.cacheOptions.pageModels,
-      sizeOf: () => 1,
+    this.attachmentService = new AttachmentService({
+      document: init.document,
+      entries,
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
     });
-    const textPages = init.cacheOptions.textPages;
-    this.textCache = new DisposableLruCache<string, TextPageMm>({
-      maxEntries:
-        typeof textPages === 'number' && Number.isFinite(textPages)
-          ? Math.max(0, Math.floor(textPages))
-          : 4,
-      sizeOf: () => 1,
+    this.mediaService = new MediaService({
+      document: init.document,
+      entries,
+      entryProvider: {
+        getEntry: (pageIndex, signal) => this.getPageEntry(pageIndex, signal),
+      },
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      media: init.documentResources.media,
+      onIndex: (count) => {
+        this.dispatcher.emit('media:index:end', { count });
+      },
     });
+    this.signatureService = new SignatureService({
+      document: init.document,
+      entries,
+      xml: this.xml,
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      signatureIndexPath: init.signatureIndexPath,
+      decodeSealImage: (bytes, format) => this.imageLoader.decodeBytes(bytes, format),
+    });
+    this.actionService = new ActionService({
+      document: init.document,
+      entryProvider: {
+        getEntry: (pageIndex, signal) => this.getPageEntry(pageIndex, signal),
+      },
+      pageIdIndex: this.pageIdIndex,
+    });
+    const exportOptions: ExportServiceOptions = {
+      document: init.document,
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      onTrack: (promise) => this.scheduler.track(promise),
+      addController: (controller) => this.scheduler.addController(controller),
+      removeController: (controller) => this.scheduler.removeController(controller),
+      render: (pageIndex, params, signal) => this.renderPage(pageIndex, params, signal),
+    };
+    if (init.exportCanvas) exportOptions.createCanvas = init.exportCanvas;
+    if (init.encodeImage) exportOptions.encodeImage = init.encodeImage;
+    this.exportService = new ExportService(exportOptions);
+    const fontOptions: FontServiceOptions = {
+      documentResources: init.documentResources,
+      entries,
+      warnings: init.warnings,
+      limits: init.limits,
+      closeSignal: this.closeController.signal,
+      isClosed: () => this.closed,
+      library: init.fontLibrary,
+      cacheBytes: init.cacheOptions.fontBytes,
+    };
+    this.fontService = new FontService(fontOptions);
   }
 
   /**
@@ -659,7 +585,11 @@ export class OFDDocument {
     });
 
     const limits: ResourceLimits = { ...DEFAULT_RESOURCE_LIMITS, ...(options.limits ?? {}) };
-    const cacheOptions: CacheOptions = { ...DEFAULT_CACHE_OPTIONS, ...(options.cache ?? {}) };
+    const cacheOptions: CacheOptions = {
+      ...DEFAULT_CACHE_OPTIONS,
+      ...(options.cache ?? {}),
+      pageWindow: resolvePageWindow(options.cache),
+    };
     const warnings = createWarningCollector(options.onWarning);
     const onWarning = createDocumentWarningHandler(warnings);
     let openedContainer: VirtualContainer | undefined;
@@ -1111,7 +1041,7 @@ export class OFDDocument {
           entry.model.size,
           (params, taskSignal, operation) =>
             this.renderPage(pageIndex, params, taskSignal, operation),
-          (exportOptions) => this.exportPage(pageIndex, entry.model.size, exportOptions),
+          (exportOptions) => this.exportService.exportPage(pageIndex, entry.model.size, exportOptions),
           (prepareOptions) => this.preparePageIndex(pageIndex, prepareOptions),
           (textOptions) => this.loadTextContent(pageIndex, textOptions),
           this.createPageEventContext(pageIndex),
@@ -1156,7 +1086,7 @@ export class OFDDocument {
       }
     })();
     // close() 需要等待 getPage 的终止事件派发完成，保证 abort 早于 close:end。
-    this.trackActiveRun(run);
+    this.scheduler.track(run);
     return run;
   }
 
@@ -1180,24 +1110,7 @@ export class OFDDocument {
   ): Promise<readonly DocumentFontResource[]> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    const result: DocumentFontResource[] = [];
-    for (const font of this.documentResources.fonts.values()) {
-      result.push({
-        id: font.id,
-        fontName: font.fontName,
-        // 可选字段缺失时省略，保证 `'familyName' in resource === false`。
-        ...(font.familyName !== undefined ? { familyName: font.familyName } : {}),
-        charset: font.charset,
-        serif: font.serif,
-        bold: font.bold,
-        italic: font.italic,
-        fixedSize: font.fixedSize,
-        ...(font.fontFile !== undefined ? { fontFile: font.fontFile } : {}),
-        documentLevel: true,
-      });
-    }
-    result.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    return result;
+    return this.fontService.resources();
   }
 
   /**
@@ -1219,7 +1132,7 @@ export class OFDDocument {
     if (start < 0 || start >= total || count <= 0) return [];
 
     const controller = new AbortController();
-    this.activeControllers.add(controller);
+    this.scheduler.addController(controller);
     const combined = combineAbortSignals([
       options.signal,
       controller.signal,
@@ -1248,11 +1161,94 @@ export class OFDDocument {
         throw error;
       } finally {
         combined.dispose();
-        this.activeControllers.delete(controller);
+        this.scheduler.removeController(controller);
       }
     })();
-    this.trackActiveRun(run);
+    this.scheduler.track(run);
     return run;
+  }
+
+  /**
+   * 取页面运行时：命中存储则返回，否则由 PageLoader 加载并写入存储。
+   *
+   * @param pageIndex 页索引。
+   * @param signal 取消信号；只影响本次等待。
+   * @returns 页面运行时。
+   * @throws OFDError 页面缺失、解码失败或取消/关闭。
+   */
+  private async getPageEntry(pageIndex: number, signal?: AbortSignal): Promise<PageEntry> {
+    const cached = this.pages.getEntry(pageIndex);
+    if (cached) return cached;
+    const entry = await this.pageLoader.load(pageIndex, signal);
+    // await 之后写 store 前复查：close 后不再写入缓存。
+    this.assertOpen();
+    throwIfAborted(signal);
+    this.pages.setEntry(pageIndex, entry);
+    return entry;
+  }
+
+  /**
+   * 取页尺寸：命中存储则返回，否则由 PageLoader 轻量解析并写入存储。
+   *
+   * @param pageIndex 页索引。
+   * @param signal 取消信号；只影响本次等待。
+   * @returns 页尺寸信息。
+   * @throws OFDError 取消或文档已关闭。
+   */
+  private async getPageInfo(pageIndex: number, signal?: AbortSignal): Promise<PageInfo> {
+    const info = await this.pageLoader.getPageInfo(pageIndex, signal);
+    this.assertOpen();
+    throwIfAborted(signal);
+    return info;
+  }
+
+  /**
+   * 取图片：PageStore 命中则返回；否则解码并写入 PageStore。
+   *
+   * 并发调用共享一次解码；调用方 signal 只影响本次等待，close 会中止共享解码。
+   *
+   * @param pageIndex 页索引；-1 表示不归属任何页。
+   * @param resource 图片资源元数据。
+   * @param target 显示尺寸目标，设备像素；缺省按原图解码。
+   * @param signal 取消信号。
+   * @returns 解码图片；所有权归 PageStore。
+   * @throws OFDError 取消、关闭或解码失败。
+   */
+  private decodeImage(
+    pageIndex: number,
+    resource: ImageResource,
+    target: ImageDecodeTarget | undefined,
+    signal: AbortSignal,
+  ): Promise<DecodedImage> {
+    this.assertOpen();
+    const key = imageKeyOf(resource.mediaFile, target);
+    const cached = this.pages.getImage(pageIndex, key);
+    if (cached) return Promise.resolve(cached);
+    const pendingKey = imagePendingKey(pageIndex, key);
+    const pending = this.imagePending.get(pendingKey);
+    if (pending) return pending.wait(signal);
+    const load = new SharedLoad<DecodedImage>(this.closeController.signal, (loadSignal) =>
+      (async (): Promise<DecodedImage> => {
+        const result = await this.imageLoader.decode({ resource, target }, loadSignal);
+        if (this.closed || loadSignal.aborted) {
+          closeDecodedImage(result.image);
+          if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
+          throw createAbortError(loadSignal.reason);
+        }
+        this.pages.setImage(pageIndex, result.key, result.image);
+        return result.image;
+      })(),
+    );
+    this.imagePending.set(pendingKey, load);
+    void load.promise
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.imagePending.get(pendingKey) === load) this.imagePending.delete(pendingKey);
+      });
+    return load.wait(signal);
   }
 
   /**
@@ -1277,7 +1273,7 @@ export class OFDDocument {
       );
     }
     throwIfAborted(options.signal);
-    const prepared = this.preparedBundles.get(pageIndex);
+    const prepared = this.pages.getBundle(pageIndex);
     if (prepared && prepared.dpi === DEFAULT_DPI) {
       throwIfAborted(options.signal);
       return;
@@ -1307,9 +1303,10 @@ export class OFDDocument {
    */
   private async runPreparePage(pageIndex: number): Promise<PreparedPageBundle> {
     const controller = new AbortController();
-    this.activeControllers.add(controller);
+    this.scheduler.addController(controller);
     const combined = combineAbortSignals([controller.signal, this.closeController.signal]);
     const run = (async (): Promise<PreparedPageBundle> => {
+      this.pages.pinPage(pageIndex);
       try {
         throwIfAborted(combined.signal);
         const entry = await this.getPageEntry(pageIndex, combined.signal);
@@ -1326,17 +1323,18 @@ export class OFDDocument {
         });
         throwIfAborted(combined.signal);
         if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-        this.preparedBundles.set(pageIndex, { dpi: DEFAULT_DPI, bundle });
+        this.pages.setBundle(pageIndex, DEFAULT_DPI, bundle);
         return bundle;
       } catch (error) {
         if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
         throw error;
       } finally {
+        this.pages.unpinPage(pageIndex);
         combined.dispose();
-        this.activeControllers.delete(controller);
+        this.scheduler.removeController(controller);
       }
     })();
-    this.trackActiveRun(run);
+    this.scheduler.track(run);
     return run;
   }
 
@@ -1374,242 +1372,23 @@ export class OFDDocument {
       ...(contentFilter !== undefined ? { contentFilter } : {}),
     };
     const key = textCacheKey(pageIndex, config);
-    const cached = this.textCache.get(key);
+    const cached = this.pages.getText(pageIndex, key);
     if (cached) return toTextPagePx(cached, dpi);
 
-    let pending = this.textPending.get(key);
-    if (!pending) {
-      pending = this.startTextBuild(pageIndex, key, config);
-      this.textPending.set(key, pending);
-    }
-    pending.waiters += 1;
+    this.pages.pinPage(pageIndex);
     try {
-      const pageMm = await waitForAbort(pending.promise, options.signal);
+      const pageMm = await this.textBuilder.build(pageIndex, config, options.signal);
+      // await 之后写缓存前复查：close 后不再写入 store。
+      if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
+      throwIfAborted(options.signal);
+      this.pages.setText(pageIndex, key, pageMm);
       return toTextPagePx(pageMm, dpi);
+    } catch (error) {
+      if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
+      throw error;
     } finally {
-      pending.waiters -= 1;
-      if (pending.waiters <= 0) {
-        // 最后一个 waiter 离开：中止无人等待的构建，并允许下一次调用重新开始。
-        pending.controller.abort();
-        if (this.textPending.get(key) === pending) this.textPending.delete(key);
-      }
+      this.pages.unpinPage(pageIndex);
     }
-  }
-
-  /**
-   * 启动共享文本构建；只在 close/无 waiter 时中止，调用方取消不污染其他 waiter。
-   *
-   * @param pageIndex 页索引。
-   * @param key 文本 mm 缓存键（不含 dpi）。
-   * @param config 规范化后的文本选项。
-   * @returns 可等待的构建句柄。
-   */
-  private startTextBuild(pageIndex: number, key: string, config: TextBuildConfig): TextPending {
-    const controller = new AbortController();
-    const combined = combineAbortSignals([controller.signal, this.closeController.signal]);
-    const pageWarning = createPageWarningHandler(this.warnings, pageIndex);
-    const onWarning = (code: string, message: string, objectId?: string): void => {
-      const warning: OFDWarning = { code, message };
-      if (objectId !== undefined) warning.objectId = objectId;
-      pageWarning(warning);
-    };
-    const promise = (async (): Promise<TextPageMm> => {
-      try {
-        const entry = await this.getPageEntry(pageIndex);
-        this.assertTextActive(combined.signal);
-        const prepared = this.preparedBundles.get(pageIndex);
-        const bundle: PreparedPageBundle =
-          prepared && prepared.dpi === DEFAULT_DPI
-            ? prepared.bundle
-            : await preparePage({
-                page: entry.model,
-                resources: entry.resources,
-                loader: this.createLoader(combined.signal, pageIndex),
-                dpi: DEFAULT_DPI,
-                strictImageCtm: this.strictImageCtm,
-                signal: combined.signal,
-                onWarning: pageWarning,
-              });
-        this.assertTextActive(combined.signal);
-        const pageMm = collectTextPageMm(bundle, {
-          layerOrder: config.layerOrder,
-          includeChars: config.includeChars,
-          includeAnnotations: config.includeAnnotations,
-          includeInvisible: config.includeInvisible,
-          maxTextItems: config.maxTextItems,
-          maxTextChars: config.maxTextChars,
-          ...(config.contentFilter !== undefined ? { contentFilter: config.contentFilter } : {}),
-          pageIndex,
-          signal: combined.signal,
-          onWarning,
-        });
-        this.assertTextActive(combined.signal);
-        this.textCache.set(key, pageMm);
-        return pageMm;
-      } catch (error) {
-        if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
-        throw error;
-      } finally {
-        combined.dispose();
-      }
-    })();
-    const pending: TextPending = { promise, controller, waiters: 0 };
-    this.trackActiveRun(promise);
-    void promise
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        if (this.textPending.get(key) === pending) this.textPending.delete(key);
-      });
-    return pending;
-  }
-
-  /**
-   * 文本构建进行中检查：close 优先于取消。
-   *
-   * @param signal 合并后的取消信号。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED。
-   */
-  private assertTextActive(signal: AbortSignal): void {
-    if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-    throwIfAborted(signal);
-  }
-
-  /**
-   * 读取单页尺寸信息；按页缓存并合并并发请求。
-   *
-   * @param pageIndex 页索引。
-   * @param signal 取消信号；共享加载只影响本次等待。
-   * @returns 页信息。
-   */
-  private getPageInfo(pageIndex: number, signal?: AbortSignal): Promise<PageInfo> {
-    const cached = this.pageInfoCache.get(pageIndex);
-    if (cached) return Promise.resolve(cached);
-    const pending = this.pageInfoPending.get(pageIndex);
-    if (pending) return pending.wait(signal);
-    const load = new SharedLoad<PageInfo>(this.closeController.signal, (loadSignal) =>
-      this.loadPageInfo(pageIndex, loadSignal)
-        .then((info) => {
-          this.pageInfoCache.set(pageIndex, info);
-          return info;
-        })
-        .finally(() => {
-          this.pageInfoPending.delete(pageIndex);
-        }),
-    );
-    this.pageInfoPending.set(pageIndex, load);
-    return load.wait(signal);
-  }
-
-  /**
-   * 轻量解码页尺寸：只读 Page.xml 的 Area 与模板引用。
-   *
-   * @param pageIndex 页索引。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 页信息；缺页/非法 Area 时 warning 并使用回退尺寸。
-   */
-  private async loadPageInfo(pageIndex: number, signal?: AbortSignal): Promise<PageInfo> {
-    const pageWarning = createPageWarningHandler(this.warnings, pageIndex);
-    const ref = this.document.pages[pageIndex];
-    let areaInfo: PageAreaInfo = { templates: [] };
-    if (!ref?.loc) {
-      pageWarning({
-        code: 'W_BAD_PATH',
-        message: `第 ${pageIndex} 页缺少 Content 文件，页尺寸按回退链处理`,
-      });
-    } else {
-      try {
-        const bytes = await this.containerOrThrow().read(ref.loc, {
-          maxBytes: this.limits.maxXmlBytes,
-          onWarning: pageWarning,
-          ...(signal ? { signal } : {}),
-        });
-        areaInfo = decodePageAreaXml(bytes, ref.id, pageWarning);
-      } catch (error) {
-        const fatal = fatalReadError(error, this.closed, signal);
-        if (fatal) throw fatal;
-        pageWarning({
-          code: 'W_BAD_PATH',
-          message: `第 ${pageIndex} 页 Content.xml 读取失败：${errorMessage(error)}`,
-        });
-      }
-    }
-
-    const templateAreas: PageAreaCandidate[] = [];
-    for (const reference of areaInfo.templates) {
-      const template = this.withTemplateLoc(reference);
-      let area: Box | undefined;
-      if (template.loc) {
-        area = await this.loadTemplateArea(template.loc, signal);
-      }
-      if (!area) {
-        pageWarning({
-          code: 'W_UNSUPPORTED_PAINT',
-          message: `模板页 ${template.id} 无可用 Area，页尺寸继续回退`,
-          resourceId: template.id,
-        });
-      }
-      templateAreas.push({ id: template.id, ...(area ? { area } : {}) });
-    }
-
-    const resolution = resolvePageArea({
-      // 缺失/非正 Area 不参与候选，避免在模板/CommonData 回退成功时误报；
-      // 只有整条回退链都失败（A4）才由 resolvePageArea 统一提示。
-      ...(isValidPageArea(areaInfo.area) ? { pageArea: areaInfo.area } : {}),
-      templateAreas,
-      ...(this.document.commonData?.pageArea
-        ? { commonDataArea: this.document.commonData.pageArea }
-        : {}),
-      onWarning: pageWarning,
-    });
-    const source =
-      resolution.source === 'page'
-        ? 'page'
-        : resolution.source === 'template'
-          ? 'template'
-          : 'default';
-    throwIfAborted(signal);
-    return {
-      index: pageIndex,
-      widthMm: resolution.size.width,
-      heightMm: resolution.size.height,
-      ...(resolution.area.x !== 0 ? { xMm: resolution.area.x } : {}),
-      ...(resolution.area.y !== 0 ? { yMm: resolution.area.y } : {}),
-      source,
-    };
-  }
-
-  /**
-   * 只读取模板页 Area；按模板 Content.xml 路径缓存。
-   *
-   * @param loc 模板 Content.xml 包内路径。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns Area；读取/解析失败时为 undefined。
-   */
-  private loadTemplateArea(loc: string, signal?: AbortSignal): Promise<Box | undefined> {
-    const cached = this.templateAreaCache.get(loc);
-    if (cached) return cached.wait(signal);
-    const load = new SharedLoad<Box | undefined>(this.closeController.signal, (loadSignal) =>
-      this.containerOrThrow()
-        .read(loc, {
-          maxBytes: this.limits.maxXmlBytes,
-          onWarning: this.documentWarningHandler,
-          signal: loadSignal,
-        })
-        .then((bytes) => decodePageAreaXml(bytes, '').area)
-        .catch((error: unknown) => {
-          const fatal = fatalReadError(error, this.closed, loadSignal);
-          if (fatal) {
-            this.templateAreaCache.delete(loc);
-            throw fatal;
-          }
-          return undefined;
-        }),
-    );
-    this.templateAreaCache.set(loc, load);
-    return load.wait(signal);
   }
 
   /**
@@ -1621,25 +1400,6 @@ export class OFDDocument {
   private assertInfoActive(signal: AbortSignal): void {
     if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
     throwIfAborted(signal);
-  }
-
-  /**
-   * 把 promise 加入 close 等待集合，并在完成后移除。
-   *
-   * @param run 进行中的异步任务。
-   */
-  private trackActiveRun<T>(run: Promise<T>): void {
-    this.activeRuns.add(run);
-    // 直接在首个 reaction 中移除：保证调用方 await 该操作后，close() 不再把它
-    // 计入 abortedOperations（.finally 会晚一个微任务）。
-    void run.then(
-      () => {
-        this.activeRuns.delete(run);
-      },
-      () => {
-        this.activeRuns.delete(run);
-      },
-    );
   }
 
   /**
@@ -1709,17 +1469,9 @@ export class OFDDocument {
   async getAttachments(
     options: { signal?: AbortSignal } = {},
   ): Promise<readonly AttachmentInfo[]> {
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const cached = this.attachmentsInfoCache;
-    if (cached) return cached;
-    const models = await this.getAttachmentModels(options.signal);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    if (this.attachmentsInfoCache) return this.attachmentsInfoCache;
-    const infos = models.map(toAttachmentInfo);
-    this.attachmentsInfoCache = infos;
-    return infos;
+    const run = this.attachmentService.list(options.signal);
+    this.scheduler.track(run);
+    return run;
   }
 
   /**
@@ -1737,20 +1489,7 @@ export class OFDDocument {
     name: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<AttachmentInfo | undefined> {
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const infos = await this.getAttachments(options);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const matches = infos.filter((item) => item.name === name);
-    if (matches.length > 1) {
-      this.documentWarningHandler({
-        code: 'W_DUPLICATE_RESOURCE',
-        message: `附件名称重复：${JSON.stringify(name)}，返回第一个`,
-        resourceId: matches[0]?.id ?? '',
-      });
-    }
-    return matches[0];
+    return this.attachmentService.byName(name, options.signal);
   }
 
   /**
@@ -1767,16 +1506,7 @@ export class OFDDocument {
     format: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<readonly AttachmentInfo[]> {
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const target = format.trim().toLowerCase();
-    if (!target) return [];
-    const infos = await this.getAttachments(options);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    return infos.filter(
-      (item) => item.format !== undefined && item.format.trim().toLowerCase() === target,
-    );
+    return this.attachmentService.byFormat(format, options.signal);
   }
 
   /**
@@ -1794,10 +1524,7 @@ export class OFDDocument {
     attachmentId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<number | undefined> {
-    const entry = await this.findAttachment(attachmentId, options);
-    if (!entry || entry.size === undefined) return undefined;
-    this.assertAttachmentSizeWithinLimit(entry);
-    return entry.size;
+    return this.attachmentService.size(attachmentId, options.signal);
   }
 
   /**
@@ -1821,28 +1548,9 @@ export class OFDDocument {
     sink: AttachmentSink,
     options: AttachmentOperationOptions = {},
   ): Promise<number> {
-    const entry = await this.findAttachment(attachmentId, options);
-    if (!entry) return 0;
-    this.assertAttachmentSizeWithinLimit(entry);
-    const maxBytes = Math.min(this.limits.maxEntryBytes, this.attachmentSizeLimit());
-    const path = this.resolveAttachmentPath(entry);
-    if (!path) return 0;
-    const signal = options.signal;
-    const combined = combineAbortSignals([signal, this.closeController.signal]);
-    const run = this.streamAttachmentBytes(
-      entry,
-      path,
-      sink,
-      options.chunkSize,
-      maxBytes,
-      combined.signal,
-    );
-    this.trackActiveRun(run);
-    try {
-      return await run;
-    } finally {
-      combined.dispose();
-    }
+    const run = this.attachmentService.save(attachmentId, sink, options);
+    this.scheduler.track(run);
+    return run;
   }
 
   /**
@@ -1860,191 +1568,10 @@ export class OFDDocument {
     attachmentId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<Uint8Array | undefined> {
-    const entry = await this.findAttachment(attachmentId, options);
-    if (!entry) return undefined;
-    this.assertAttachmentSizeWithinLimit(entry);
-    const path = this.resolveAttachmentPath(entry);
-    if (!path) return undefined;
-    const maxBytes = Math.min(this.limits.maxEntryBytes, this.attachmentSizeLimit());
-    const combined = combineAbortSignals([options.signal, this.closeController.signal]);
-    const run = (async (): Promise<Uint8Array | undefined> => {
-      try {
-        throwIfAborted(combined.signal);
-        let bytes: Uint8Array;
-        try {
-          bytes = await this.containerOrThrow().read(path, {
-            maxBytes,
-            onWarning: this.documentWarningHandler,
-            signal: combined.signal,
-          });
-        } catch (error) {
-          if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
-          if (combined.signal.aborted) throw createAbortError();
-          if (isOFDError(error) && error.code !== 'OFD_ENTRY_NOT_FOUND') throw error;
-          this.documentWarningHandler({
-            code: 'W_ATTACHMENT_RESOURCE',
-            message: `附件 ${entry.id} 读取失败：${path}（${errorMessage(error)}）`,
-            resourceId: entry.id,
-            objectId: entry.id,
-          });
-          return undefined;
-        }
-        if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-        throwIfAborted(combined.signal);
-        return bytes;
-      } finally {
-        combined.dispose();
-      }
-    })();
-    this.trackActiveRun(run);
+    const run = this.attachmentService.read(attachmentId, options.signal);
+    this.scheduler.track(run);
     return run;
   }
-
-  /**
-   * 查找附件模型。
-   *
-   * 未声明 Attachments 时直接返回 undefined 且不 warning；声明了索引但 ID 找不到时
-   * 上报 `W_ATTACHMENT_RESOURCE`。
-   *
-   * @param attachmentId 附件 ID 原文。
-   * @param options 取消信号。
-   * @returns 附件模型；不可用时 undefined。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED。
-   */
-  private async findAttachment(
-    attachmentId: string,
-    options: { signal?: AbortSignal } = {},
-  ): Promise<AttachmentModel | undefined> {
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    if (!this.document.attachmentsFile) return undefined;
-    const normalizedId = normalizeResourceId(attachmentId);
-    const models = await this.getAttachmentModels(options.signal);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const entry = models.find((item) => item.id === normalizedId);
-    if (!entry) {
-      this.documentWarningHandler({
-        code: 'W_ATTACHMENT_RESOURCE',
-        message: `附件 ${JSON.stringify(attachmentId)} 不存在`,
-        objectId: normalizedId || attachmentId,
-      });
-      return undefined;
-    }
-    return entry;
-  }
-
-  /**
-   * 解析附件内容的包内路径。
-   *
-   * @param entry 附件模型。
-   * @returns 包内路径；未声明 FileLoc 时 warning 并返回 undefined。
-   */
-  private resolveAttachmentPath(entry: AttachmentModel): string | undefined {
-    const path = entry.fileLoc;
-    if (path) return path;
-    this.documentWarningHandler({
-      code: 'W_ATTACHMENT_RESOURCE',
-      message: `附件 ${entry.id} 未声明可用的 FileLoc`,
-      resourceId: entry.id,
-      objectId: entry.id,
-    });
-    return undefined;
-  }
-
-  /**
-   * 单附件大小上限。
-   *
-   * @returns 上限，byte；`limits.maxAttachmentBytes` 未配置或非法时回退 `maxEntryBytes`。
-   */
-  private attachmentSizeLimit(): number {
-    const configured = this.limits.maxAttachmentBytes;
-    if (configured === undefined || !Number.isFinite(configured) || configured <= 0) {
-      return this.limits.maxEntryBytes;
-    }
-    return configured;
-  }
-
-  /**
-   * 按声明大小（byte）校验是否超过单附件上限；超限抛错，不读取内容。
-   *
-   * @param entry 附件模型。
-   * @throws OFDError `OFD_LIMIT_EXCEEDED` 当声明大小超过上限时。
-   */
-  private assertAttachmentSizeWithinLimit(entry: AttachmentModel): void {
-    if (entry.size === undefined) return;
-    const limit = this.attachmentSizeLimit();
-    if (entry.size > limit) {
-      throw new OFDError(
-        'OFD_LIMIT_EXCEEDED',
-        `附件 ${entry.id} 声明大小 ${entry.size} byte 超过上限 ${limit} byte`,
-      );
-    }
-  }
-
-  /**
-   * 读取附件内容并按块回调写出。
-   *
-   * 容器只提供整块读取时，在内存中按 `chunkSize` 切分后顺序回调，避免调用方同时
-   * 持有解码副本与容器副本；sink 抛错立即中止。
-   *
-   * @param entry 附件模型。
-   * @param path 附件内容包内路径。
-   * @param sink 分块写出回调。
-   * @param chunkSize 单块字节数；非法值回退默认值。
-   * @param maxBytes 读取大小上限，byte。
-   * @param signal 合并后的取消信号。
-   * @returns 写入字节总数，byte。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED / OFD_LIMIT_EXCEEDED / OFD_INVALID_PACKAGE；sink 自身错误。
-   */
-  private async streamAttachmentBytes(
-    entry: AttachmentModel,
-    path: string,
-    sink: AttachmentSink,
-    chunkSize: number | undefined,
-    maxBytes: number,
-    signal: AbortSignal,
-  ): Promise<number> {
-    throwIfAborted(signal);
-    let bytes: Uint8Array;
-    try {
-      bytes = await this.containerOrThrow().read(path, {
-        maxBytes,
-        onWarning: this.documentWarningHandler,
-        signal,
-      });
-    } catch (error) {
-      if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
-      if (signal.aborted) throw createAbortError();
-      if (isOFDError(error) && error.code === 'OFD_ENTRY_NOT_FOUND') {
-        this.documentWarningHandler({
-          code: 'W_ATTACHMENT_RESOURCE',
-          message: `附件 ${entry.id} 读取失败：${path}（${errorMessage(error)}）`,
-          resourceId: entry.id,
-          objectId: entry.id,
-        });
-        return 0;
-      }
-      throw error;
-    }
-    if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-    if (bytes.byteLength > maxBytes) {
-      throw new OFDError(
-        'OFD_LIMIT_EXCEEDED',
-        `附件 ${entry.id} 大小 ${bytes.byteLength} byte 超过上限 ${maxBytes} byte`,
-      );
-    }
-    const size = normalizeAttachmentChunkSize(chunkSize);
-    let written = 0;
-    for (let offset = 0; offset < bytes.byteLength; offset += size) {
-      throwIfAborted(signal);
-      const chunk = bytes.subarray(offset, Math.min(offset + size, bytes.byteLength));
-      await sink(chunk);
-      written += chunk.byteLength;
-    }
-    return written;
-  }
-
 
   /**
    * 读取文档内全部音视频资源（`MultiMedia` 中 `Type` 为 `Audio`/`Video`）。
@@ -2060,25 +1587,9 @@ export class OFDDocument {
   async getMediaResources(
     options: { signal?: AbortSignal } = {},
   ): Promise<readonly MediaResource[]> {
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const cached = this.mediaResourcesCache;
-    if (cached) return cached;
-    const limit = normalizeMediaResourceCountLimit(this.limits.maxMediaResourceCount);
-    const collected = [...this.documentResources.media.values()].sort((a, b) =>
-      compareResourceIds(a.id, b.id),
-    );
-    const kept = limit > 0 ? collected.slice(0, limit) : collected;
-    if (collected.length > kept.length) {
-      this.documentWarningHandler({
-        code: 'W_MEDIA_LIMIT',
-        message: `音视频资源 ${collected.length} 个超过上限 ${limit} 个，多余声明被忽略`,
-      });
-    }
-    const result: readonly MediaResource[] = kept.map((item) => fillMediaSize(item, this.container));
-    this.mediaResourcesCache = result;
-    this.dispatcher.emit('media:index:end', { count: result.length });
-    return result;
+    const run = this.mediaService.list(options.signal);
+    this.scheduler.track(run);
+    return run;
   }
 
   /**
@@ -2097,8 +1608,7 @@ export class OFDDocument {
     resourceId: ResourceId,
     options: MediaResourceQueryOptions = {},
   ): Promise<MediaResource | undefined> {
-    const found = await this.findMediaResource(resourceId, options);
-    return found ? fillMediaSize(found, this.container) : undefined;
+    return this.mediaService.one(resourceId, options);
   }
 
   /**
@@ -2118,130 +1628,9 @@ export class OFDDocument {
     resourceId: ResourceId,
     options: MediaResourceQueryOptions = {},
   ): Promise<Uint8Array | undefined> {
-    const found = await this.findMediaResource(resourceId, options);
-    if (!found) return undefined;
-    const maxBytes = this.mediaSizeLimit(options.maxBytes);
-    const path = found.mediaFile;
-    const container = this.containerOrThrow();
-    const declared = container.stat(path)?.size;
-    if (declared !== undefined && declared > maxBytes) {
-      throw new OFDError(
-        'OFD_LIMIT_EXCEEDED',
-        `音视频资源 ${found.id} 声明大小 ${declared} byte 超过上限 ${maxBytes} byte`,
-      );
-    }
-    // 容器读取同时受打开时的 maxEntryBytes 限制，媒体读取需显式放宽到本次生效上限。
-    const readMaxBytes = Math.max(
-      maxBytes,
-      Number.isFinite(this.limits.maxEntryBytes) ? this.limits.maxEntryBytes : 0,
-    );
-    const combined = combineAbortSignals([options.signal, this.closeController.signal]);
-    const run = (async (): Promise<Uint8Array | undefined> => {
-      try {
-        throwIfAborted(combined.signal);
-        let bytes: Uint8Array;
-        try {
-          bytes = await container.read(path, {
-            maxBytes: readMaxBytes,
-            onWarning: this.documentWarningHandler,
-            signal: combined.signal,
-          });
-        } catch (error) {
-          if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
-          if (combined.signal.aborted) throw createAbortError();
-          // 限制/包损坏原样抛出；条目缺失归为资源不可用，warning 后返回 undefined。
-          if (isOFDError(error) && error.code !== 'OFD_ENTRY_NOT_FOUND') throw error;
-          this.documentWarningHandler({
-            code: 'W_MEDIA_RESOURCE',
-            message: `音视频资源 ${found.id} 读取失败：${path}（${errorMessage(error)}）`,
-            resourceId: found.id,
-            objectId: found.id,
-          });
-          return undefined;
-        }
-        if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-        throwIfAborted(combined.signal);
-        if (bytes.byteLength > maxBytes) {
-          throw new OFDError(
-            'OFD_LIMIT_EXCEEDED',
-            `音视频资源 ${found.id} 大小 ${bytes.byteLength} byte 超过上限 ${maxBytes} byte`,
-          );
-        }
-        return bytes;
-      } finally {
-        combined.dispose();
-      }
-    })();
-    this.trackActiveRun(run);
+    const run = this.mediaService.data(resourceId, options);
+    this.scheduler.track(run);
     return run;
-  }
-
-  /**
-   * 在资源作用域内查找音视频资源。
-   *
-   * 查找顺序：给定 `pageIndex` 时为「页级 → 模板级 → 文档级」；未给定页索引时先查
-   * 「文档 → 公共」，未命中再回退到任意页资源并上报 `W_MEDIA_SCOPE_AMBIGUOUS`。
-   *
-   * @param resourceId 资源 ID 原文。
-   * @param options 取消信号与来源页索引。
-   * @returns 音视频资源；不存在或类型不符时 undefined。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED / OFD_PAGE_NOT_FOUND。
-   */
-  private async findMediaResource(
-    resourceId: ResourceId,
-    options: MediaResourceQueryOptions,
-  ): Promise<MediaResource | undefined> {
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const normalizedId = normalizeResourceId(resourceId);
-    if (!normalizedId) return undefined;
-    const pageIndex = options.pageIndex;
-    if (pageIndex !== undefined) {
-      this.assertPageIndex(pageIndex);
-      const entry = await this.getPageEntry(pageIndex, options.signal);
-      this.assertOpen();
-      throwIfAborted(options.signal);
-      return entry.resources.getMedia(normalizedId);
-    }
-    const direct = this.documentResources.media.get(normalizedId);
-    if (direct) return direct;
-    const fallback = await this.findMediaInPageResources(normalizedId, options.signal);
-    if (fallback) {
-      this.documentWarningHandler({
-        code: 'W_MEDIA_SCOPE_AMBIGUOUS',
-        message: `音视频资源 ${normalizedId} 仅在页级资源中声明，未提供 pageIndex，作用域不确定`,
-        resourceId: normalizedId,
-      });
-    }
-    return fallback;
-  }
-
-  /**
-   * 遍历各页资源查找音视频资源；仅在未提供页索引时作为回退使用。
-   *
-   * @param normalizedId 已规范化的资源 ID。
-   * @param signal 取消信号。
-   * @returns 第一个命中的音视频资源；各页都没有时 undefined。
-   * @throws OFDError OFD_ABORTED / OFD_CLOSED。
-   */
-  private async findMediaInPageResources(
-    normalizedId: ResourceId,
-    signal?: AbortSignal,
-  ): Promise<MediaResource | undefined> {
-    for (let index = 0; index < this.pageCount; index += 1) {
-      throwIfAborted(signal);
-      let entry: PageEntry;
-      try {
-        entry = await this.getPageEntry(index, signal);
-      } catch (error) {
-        const fatal = fatalReadError(error, this.closed, signal);
-        if (fatal) throw fatal;
-        continue;
-      }
-      const found = entry.resources.getMedia(normalizedId);
-      if (found) return found;
-    }
-    return undefined;
   }
 
   /**
@@ -2254,19 +1643,6 @@ export class OFDDocument {
     if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= this.pageCount) {
       throw new OFDError('OFD_PAGE_NOT_FOUND', `页索引越界：${pageIndex}`);
     }
-  }
-
-  /**
-   * 单次音视频读取上限。
-   *
-   * @param override 调用方覆盖值，byte；省略或非法时忽略。
-   * @returns 上限，byte；`maxMediaBytes` 未配置或非法时回退 256 MiB，取与覆盖值的较小者。
-   */
-  private mediaSizeLimit(override: number | undefined): number {
-    const configured = normalizePositive(this.limits.maxMediaBytes, DEFAULT_MEDIA_BYTES);
-    if (override === undefined) return configured;
-    const requested = normalizePositive(override, configured);
-    return Math.min(configured, requested);
   }
 
   /**
@@ -2307,7 +1683,7 @@ export class OFDDocument {
    * @returns 动作列表，保持 XML 顺序。
    */
   getDocumentActions(): readonly ActionInfo[] {
-    return this.document.actions ?? [];
+    return this.actionService.documentActions();
   }
 
   /**
@@ -2324,11 +1700,7 @@ export class OFDDocument {
   ): Promise<readonly ActionInfo[]> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    this.assertPageIndex(pageIndex);
-    const entry = await this.getPageEntry(pageIndex, options.signal);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    return entry.actions;
+    return this.actionService.pageActions(pageIndex, options.signal);
   }
 
   /**
@@ -2350,16 +1722,7 @@ export class OFDDocument {
   ): Promise<readonly ActionInfo[]> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    this.assertPageIndex(pageIndex);
-    const entry = await this.getPageEntry(pageIndex, options.signal);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    if ('objectId' in target) {
-      const objectId = normalizeResourceId(target.objectId);
-      if (!objectId) return [];
-      return entry.objectActions.get(objectId) ?? [];
-    }
-    return entry.pathActions.get(pathKey(target.path)) ?? [];
+    return this.actionService.objectActions(pageIndex, target, options.signal);
   }
 
   /**
@@ -2378,14 +1741,7 @@ export class OFDDocument {
   ): Promise<readonly ActionInfo[]> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    let nodes: readonly OutlineNode[] = this.document.outlines ?? [];
-    let node: OutlineNode | undefined;
-    for (const index of path) {
-      node = nodes[index];
-      if (!node) return [];
-      nodes = node.children;
-    }
-    return node?.actions ?? [];
+    return this.actionService.outlineActions(path, options.signal);
   }
 
   /**
@@ -2407,17 +1763,7 @@ export class OFDDocument {
   ): Promise<readonly ActionGeometryEntry[]> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    this.assertPageIndex(pageIndex);
-    const entry = await this.getPageEntry(pageIndex, options.signal);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    return collectPageActionGeometries(
-      entry.model,
-      entry.actions,
-      entry.objectActions,
-      entry.pathActions,
-      options.dpi,
-    );
+    return this.actionService.pageActionGeometries(pageIndex, options);
   }
 
   /**
@@ -2434,42 +1780,9 @@ export class OFDDocument {
     event: ActionEvent,
     options: { signal?: AbortSignal } = {},
   ): Promise<readonly ActionInfo[]> {
-    const pageActions = await this.getPageActions(pageIndex, options);
-    const entry = await this.getPageEntry(pageIndex, options.signal);
     this.assertOpen();
     throwIfAborted(options.signal);
-    const result: ActionInfo[] = pageActions.filter((action) => action.event === event);
-    for (const group of entry.objectActions.values()) {
-      for (const action of group) {
-        if (action.event === event) result.push(action);
-      }
-    }
-    for (const group of entry.pathActions.values()) {
-      for (const action of group) {
-        if (action.event === event) result.push(action);
-      }
-    }
-    return result;
-  }
-
-  /**
-   * 构造动作解码上下文。
-   *
-   * 资源存在性按文档级索引校验（页级声明在页面解码阶段已并入页作用域，且此处的
-   * 校验只用于「引用的资源缺失」提示，不承担作用域解析）。
-   *
-   * @param onWarning warning 回调。
-   * @returns 动作解码上下文。
-   */
-  private actionDecodeContext(onWarning: (warning: OFDWarning) => void): ActionDecodeContext {
-    return {
-      pageIndex: this.pageIdIndex,
-      onWarning,
-      maxActionsPerNode: normalizeActionsPerNode(this.limits.maxActionsPerNode),
-      hasResource: (resourceId: ResourceId) =>
-        this.documentResources.images.has(resourceId) ||
-        this.documentResources.media.has(resourceId),
-    };
+    return this.actionService.pageActionsByEvent(pageIndex, event, options.signal);
   }
 
   /**
@@ -2487,30 +1800,9 @@ export class OFDDocument {
   ): Promise<readonly SignatureEntryInfo[]> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    const cached = this.signatureEntriesCache;
-    if (cached) return cached;
-    if (!this.signatureIndexPath) {
-      this.signatureEntriesCache = [];
-      return [];
-    }
-    let pending = this.signatureEntriesPending;
-    if (!pending) {
-      pending = new SharedLoad<readonly SignatureEntryInfo[]>(
-        this.closeController.signal,
-        (loadSignal) => this.loadSignatureEntries(loadSignal),
-      );
-      this.signatureEntriesPending = pending;
-      this.trackActiveRun(pending.promise);
-      void pending.promise
-        .then(
-          () => undefined,
-          () => undefined,
-        )
-        .finally(() => {
-          if (this.signatureEntriesPending === pending) this.signatureEntriesPending = undefined;
-        });
-    }
-    return pending.wait(options.signal);
+    const run = this.signatureService.entries(options.signal);
+    this.scheduler.track(run);
+    return run;
   }
 
   /**
@@ -2530,45 +1822,8 @@ export class OFDDocument {
   ): Promise<SignedValueFile | undefined> {
     this.assertOpen();
     throwIfAborted(options.signal);
-    const entries = await this.getSignatureEntries(options);
-    this.assertOpen();
-    throwIfAborted(options.signal);
-    const normalizedId = normalizeResourceId(signatureId);
-    const entry = entries.find((item) => item.id === normalizedId);
-    if (!entry || !entry.hasSignedValue || !entry.signedValuePath) return undefined;
-    const path = entry.signedValuePath;
-    const combined = combineAbortSignals([options.signal, this.closeController.signal]);
-    const run = (async (): Promise<SignedValueFile | undefined> => {
-      try {
-        throwIfAborted(combined.signal);
-        let bytes: Uint8Array;
-        try {
-          bytes = await this.readSignatureFile(path, combined.signal);
-        } catch (error) {
-          if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
-          if (combined.signal.aborted) throw createAbortError();
-          if (
-            isOFDError(error) &&
-            (error.code === 'OFD_LIMIT_EXCEEDED' || error.code === 'OFD_INVALID_PACKAGE')
-          ) {
-            throw error;
-          }
-          this.documentWarningHandler({
-            code: 'W_SIGNATURE_RESOURCE',
-            message: `签章 ${entry.id} 的 SignedValue 读取失败：${path}（${errorMessage(error)}）`,
-            resourceId: entry.id,
-            objectId: entry.id,
-          });
-          return undefined;
-        }
-        if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-        throwIfAborted(combined.signal);
-        return { signatureId: entry.id, path, data: bytes, byteLength: bytes.byteLength };
-      } finally {
-        combined.dispose();
-      }
-    })();
-    this.trackActiveRun(run);
+    const run = this.signatureService.signedValue(signatureId, options.signal);
+    this.scheduler.track(run);
     return run;
   }
 
@@ -2589,11 +1844,11 @@ export class OFDDocument {
     const startedAt = Date.now();
     // 先派发 close:start，再中止活动操作；宿主据此停止 loading 计时并拒绝新操作。
     this.dispatcher.emit('document:close:start', { operationId });
-    const abortedOperations = this.activeRuns.size;
+    const abortedOperations = this.scheduler.size;
     this.closeController.abort();
-    for (const controller of this.activeControllers) controller.abort();
+    this.scheduler.abortControllers();
     // 等待已开始的渲染结束（取消后通常在下一个对象/I/O 边界退出）。
-    await Promise.allSettled([...this.activeRuns]);
+    await this.scheduler.settle();
 
     // 关闭顺序：先容器，再渲染器/字体/图片；借用容器只清引用。
     const container = this.container;
@@ -2610,43 +1865,28 @@ export class OFDDocument {
     } catch {
       // 渲染器释放失败不阻塞关闭。
     }
-    this.fontLibrary.dispose();
-    this.xmlCache.clear();
-    this.xmlPending.clear();
-    this.fontBytesCache.clear();
-    this.fontBytesPending.clear();
-    this.imageCache.clear();
+    this.fontService.dispose();
+    this.pageLoader.clear();
+    this.textBuilder.clear();
+    this.pages.clear();
     this.imagePending.clear();
-    this.signatureSealPromises.clear();
-    for (const image of this.signatureSealImages) {
+    this.xml.clear();
+    this.signatureService.clear();
+    for (const image of this.vectorSealImages) {
       const close = (image.data as { close?: () => void }).close;
       if (typeof close === 'function') {
         try {
           close.call(image.data);
         } catch {
-          // 印章 ImageBitmap.close 失败不影响关闭流程。
+          // 矢量章画布释放失败不影响关闭流程。
         }
       }
     }
-    this.signatureSealImages.clear();
-    this.signatureBundlePromise = undefined;
-    this.signatureEntriesCache = undefined;
-    this.signatureEntriesPending = undefined;
-    this.attachmentsCache = undefined;
-    this.attachmentsInfoCache = undefined;
-    this.attachmentsPending = undefined;
-    this.pageCache.clear();
-    this.pagePending.clear();
-    this.pageInfoCache.clear();
-    this.pageInfoPending.clear();
-    this.templateAreaCache.clear();
-    this.preparedBundles.clear();
+    this.vectorSealImages.clear();
+    this.vectorSealPromises.clear();
+    this.attachmentService.clear();
+    this.mediaService.clear();
     this.preparePending.clear();
-    this.textCache.clear();
-    this.textPending.clear();
-    this.templateCache.clear();
-    this.resourceIndexCache.clear();
-    this.annotationCache.clear();
 
     // close:end 是本文档的最后一帧事件；随后静默并清理页面过滤监听器。
     this.dispatcher.emit('document:close:end', {
@@ -2706,12 +1946,12 @@ export class OFDDocument {
     operation?: PageRenderOperation,
   ): Promise<void> {
     const canvas = params.canvasContext.canvas;
-    const previous = this.canvasChains.get(canvas) ?? Promise.resolve();
     const controller = new AbortController();
-    this.activeControllers.add(controller);
+    this.scheduler.addController(controller);
     const combined = combineAbortSignals([taskSignal, controller.signal, this.closeController.signal]);
 
     const run = (async (): Promise<void> => {
+      this.pages.pinPage(pageIndex);
       try {
         this.assertOpen();
         this.validateRenderParams(pageIndex, params);
@@ -2719,7 +1959,10 @@ export class OFDDocument {
         const entry = await this.getPageEntry(pageIndex, combined.signal);
         throwIfAborted(combined.signal);
         const pageWarning = createPageWarningHandler(this.warnings, pageIndex);
-        const prepared = this.preparedBundles.get(pageIndex);
+        const prepared = this.pages.getBundle(pageIndex);
+        if (prepared && prepared.dpi === params.viewport.dpi) {
+          this.pages.touchBundle(pageIndex);
+        }
         const bundle =
           prepared && prepared.dpi === params.viewport.dpi
             ? prepared.bundle
@@ -2779,23 +2022,13 @@ export class OFDDocument {
         }
         throw renderError;
       } finally {
+        this.pages.unpinPage(pageIndex);
         combined.dispose();
-        this.activeControllers.delete(controller);
+        this.scheduler.removeController(controller);
       }
     })();
 
-    // 同一 Canvas 串行：前一个任务失败也继续执行后一个（失败由各自 promise 承担）。
-    const chain = previous.catch(() => undefined).then(() => run);
-    this.canvasChains.set(canvas, chain);
-    this.activeRuns.add(chain);
-    // 在首个 reaction 中移除活动记录，close() 的 abortedOperations 不把已完成
-    // 的渲染算作被中止；同时清理该 Canvas 的链引用。
-    const releaseChain = (): void => {
-      this.activeRuns.delete(chain);
-      if (this.canvasChains.get(canvas) === chain) this.canvasChains.delete(canvas);
-    };
-    void chain.then(releaseChain, releaseChain);
-    await chain;
+    await this.scheduler.enqueue(canvas, () => run);
   }
 
   /**
@@ -2837,252 +2070,6 @@ export class OFDDocument {
       };
     }
     return undefined;
-  }
-
-  /**
-   * 导出整页图片（被 `OFDPage.exportImage` 调用）。
-   *
-   * 导出使用独立的离屏画布与页面渲染管线，不经过宿主主 Canvas；导出期间
-   * 注册到 activeRuns，`close()` 会中止并等待本次导出结束。
-   *
-   * @param pageIndex 页索引。
-   * @param pageSize 页尺寸，单位 mm。
-   * @param options 导出参数。
-   * @returns 编码后的图片结果。
-   */
-  private exportPage(
-    pageIndex: number,
-    pageSize: PageSize,
-    options: PageImageExportOptions,
-  ): Promise<PageImageResult> {
-    this.assertOpen();
-    const controller = new AbortController();
-    this.activeControllers.add(controller);
-    const combined = combineAbortSignals([
-      options?.signal,
-      controller.signal,
-      this.closeController.signal,
-    ]);
-    const run = (async (): Promise<PageImageResult> => {
-      try {
-        return await this.runExportPage(pageIndex, pageSize, options, combined.signal);
-      } catch (error) {
-        // close 与导出竞争时以 OFD_CLOSED 结束，不返回编码结果。
-        if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭', { cause: error });
-        throw error;
-      } finally {
-        combined.dispose();
-        this.activeControllers.delete(controller);
-      }
-    })();
-    this.activeRuns.add(run);
-    void run.then(
-      () => undefined,
-      () => undefined,
-    ).finally(() => {
-      this.activeRuns.delete(run);
-    });
-    return run;
-  }
-
-  /**
-   * 执行整页导出：创建画布、填背景、渲染并编码。
-   *
-   * @param pageIndex 页索引。
-   * @param pageSize 页尺寸，单位 mm。
-   * @param options 导出参数。
-   * @param signal 合并后的取消信号。
-   * @returns 编码后的图片结果。
-   */
-  private async runExportPage(
-    pageIndex: number,
-    pageSize: PageSize,
-    options: PageImageExportOptions,
-    signal: AbortSignal,
-  ): Promise<PageImageResult> {
-    this.assertExportActive(signal);
-    const exportOptions = options ?? {};
-    const dpi = normalizeExportDpi(exportOptions.dpi);
-    const format = normalizeExportFormat(exportOptions.format);
-    const quality = normalizeExportQuality(exportOptions.quality, format);
-    const rotation = this.resolveExportRotation(pageIndex, exportOptions.rotation);
-    const viewport = getPageViewport(pageSize, { dpi });
-    const width = Math.max(1, Math.ceil(viewport.width));
-    const height = Math.max(1, Math.ceil(viewport.height));
-    const swapped = rotation === 90 || rotation === 270;
-    const outputWidth = swapped ? height : width;
-    const outputHeight = swapped ? width : height;
-    if (
-      this.limits.maxCanvasPixels > 0 &&
-      outputWidth * outputHeight > this.limits.maxCanvasPixels
-    ) {
-      throw new OFDError(
-        'OFD_CANVAS_TOO_LARGE',
-        `导出画布 ${outputWidth}×${outputHeight} 超过画布像素上限 ${this.limits.maxCanvasPixels}`,
-      );
-    }
-
-    const source = this.createExportSurface(width, height);
-    const background = resolveExportBackground(source.context, exportOptions.background, format);
-    fillExportBackground(source.context, width, height, background);
-
-    // 导出过滤只来自本次导出选项：不记忆页面最近一次 render 用的过滤。
-    const contentFilter = exportOptions.contentFilter;
-    await this.renderPage(
-      pageIndex,
-      {
-        canvasContext: source.context,
-        viewport: { width: viewport.width, height: viewport.height, dpi },
-        ...(contentFilter !== undefined ? { contentFilter } : {}),
-        signal,
-      },
-      signal,
-    );
-    this.assertExportActive(signal);
-
-    let finalCanvas = source.canvas;
-    if (rotation !== 0) {
-      // 先绘制到原始方向画布，再旋转换向到输出画布；背景在旋转后重新铺满，避免角部黑边。
-      const rotated = this.createExportSurface(outputWidth, outputHeight);
-      fillExportBackground(rotated.context, outputWidth, outputHeight, background);
-      rotated.context.save();
-      applyExportRotation(
-        rotated.context,
-        rotation,
-        outputWidth,
-        outputHeight,
-      );
-      rotated.context.drawImage(source.canvas, 0, 0, width, height);
-      rotated.context.restore();
-      this.assertExportActive(signal);
-      finalCanvas = rotated.canvas;
-    }
-
-    const data = await this.encodeExportCanvas(finalCanvas, format, quality);
-    this.assertExportActive(signal);
-    return {
-      data,
-      mime: mimeOfPageImageFormat(format),
-      width: outputWidth,
-      height: outputHeight,
-      dpi,
-    };
-  }
-
-  /**
-   * 解析导出旋转；非法值 warning 后回退 0。
-   *
-   * @param pageIndex 页索引。
-   * @param rotation 调用方旋转值。
-   * @returns 0/90/180/270。
-   */
-  private resolveExportRotation(
-    pageIndex: number,
-    rotation: PageImageExportOptions['rotation'],
-  ): ExportRotation {
-    if (rotation === undefined) return 0;
-    if (rotation === 0 || rotation === 90 || rotation === 180 || rotation === 270) {
-      return rotation;
-    }
-    createPageWarningHandler(this.warnings, pageIndex)({
-      code: 'W_BAD_NUMBER',
-      message: `导出旋转 ${String(rotation)} 非法，已回退 0`,
-      // 使用独立 objectId，避免与页面解析阶段的 W_BAD_NUMBER 去重。
-      objectId: 'exportImage.rotation',
-    });
-    return 0;
-  }
-
-  /**
-   * 创建并校验导出画布。
-   *
-   * @param width 画布宽，设备像素。
-   * @param height 画布高，设备像素。
-   * @returns 画布与 2D 上下文。
-   * @throws OFDError 创建失败或尺寸不符。
-   */
-  private createExportSurface(
-    width: number,
-    height: number,
-  ): { canvas: Canvas2DLike; context: CanvasRenderingContext2DLike } {
-    let entry: { canvas: Canvas2DLike; context: CanvasRenderingContext2DLike };
-    try {
-      const factory = new H5CanvasFactory(
-        this.exportCanvas ? { createCanvas: this.exportCanvas } : {},
-      );
-      entry = factory.create(width, height);
-    } catch (error) {
-      throw wrapError(error, 'OFD_RENDERER_UNSUPPORTED', '页面图片导出创建画布失败');
-    }
-    const { canvas } = entry;
-    if (canvas.width !== width || canvas.height !== height) {
-      throw new OFDError(
-        'OFD_CANVAS_SIZE_MISMATCH',
-        `导出画布尺寸 ${canvas.width}×${canvas.height} 与请求 ${width}×${height} 不符`,
-      );
-    }
-    return entry;
-  }
-
-  /**
-   * 编码整页画布：优先取文档级 encodeImage，其次浏览器 Canvas 原生入口。
-   *
-   * @param canvas 已绘制的整页画布。
-   * @param format 输出格式。
-   * @param quality 规范化后的质量；PNG 固定为 1。
-   * @returns 非空编码字节。
-   */
-  private async encodeExportCanvas(
-    canvas: Canvas2DLike,
-    format: PageImageFormat,
-    quality: number,
-  ): Promise<Uint8Array> {
-    const source = canvas as CanvasImageEncodeSource;
-    const mime = mimeOfPageImageFormat(format);
-    if (this.encodeImage) {
-      try {
-        return ensureEncodedBytes(
-          await this.encodeImage(source, format, quality),
-          'encodeImage 返回无效图片',
-        );
-      } catch (error) {
-        throw encodeExportError('页面图片编码失败', error);
-      }
-    }
-    if (typeof source.convertToBlob === 'function') {
-      try {
-        const blob = await source.convertToBlob({ type: mime, quality });
-        return await blobToBytes(blob);
-      } catch (error) {
-        throw encodeExportError('convertToBlob 编码失败', error);
-      }
-    }
-    if (typeof source.toBlob === 'function') {
-      try {
-        const blob = await new Promise<Blob | null>((resolve, reject) => {
-          try {
-            source.toBlob!((value) => resolve(value), mime, quality);
-          } catch (error) {
-            reject(error);
-          }
-        });
-        return await blobToBytes(blob);
-      } catch (error) {
-        throw encodeExportError('toBlob 编码失败', error);
-      }
-    }
-    throw encodeExportError('页面图片导出缺少编码器：请注入 OFDOpenOptions.encodeImage');
-  }
-
-  /**
-   * 断言导出仍可继续；close 优先于取消上报 OFD_CLOSED。
-   *
-   * @param signal 合并后的取消信号。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED。
-   */
-  private assertExportActive(signal: AbortSignal): void {
-    if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-    throwIfAborted(signal);
   }
 
   /**
@@ -3164,19 +2151,19 @@ export class OFDDocument {
     return {
       loadFontFaces: async (resources) => {
         throwIfAborted(signal);
-        return this.loadFontFaces(resources, signal);
+        return this.fontService.loadFaces(resources, signal);
       },
-      decodeImage: async (resource) => {
+      decodeImage: async (resource, target) => {
         throwIfAborted(signal);
-        return this.decodeImage(resource, signal);
+        return this.decodeImage(pageIndex, resource, target, signal);
       },
       loadTemplatePage: async (ref) => {
         throwIfAborted(signal);
-        return this.loadTemplatePageModel(ref, signal);
+        return this.pageLoader.loadTemplatePageModel(ref, signal);
       },
       loadAnnotations: async (page) => {
         throwIfAborted(signal);
-        return this.loadAnnotations(page, signal);
+        return this.pageLoader.loadAnnotations(page, signal);
       },
       ...(this.signatureIndexPath && this.signatureLoading
         ? {
@@ -3187,7 +2174,7 @@ export class OFDDocument {
             },
             decodeSeal: async (seal: SealImage) => {
               throwIfAborted(signal);
-              return this.decodeSeal(seal);
+              return this.decodeSealImage(seal);
             },
             // 签章印章先在目标精度重采样一次再贴图，避免细笔画掩码章被页面缩放压浅。
             ...(resampleSurface
@@ -3199,468 +2186,6 @@ export class OFDDocument {
           }
         : {}),
     };
-  }
-
-  /**
-   * 加载页级资源作用域与模板页。
-   *
-   * @param pageIndex 页索引。
-   * @param signal 取消信号；共享加载只影响本次等待。
-   * @returns 页面运行时。
-   */
-  private async getPageEntry(pageIndex: number, signal?: AbortSignal): Promise<PageEntry> {
-    const cached = this.pageCache.get(pageIndex);
-    if (cached) return cached.wait(signal);
-    const pending = this.pagePending.get(pageIndex);
-    if (pending) return pending.wait(signal);
-
-    const load = new SharedLoad<PageEntry>(this.closeController.signal, (loadSignal) =>
-      this.loadPageEntry(pageIndex, loadSignal)
-        .catch((error: unknown) => {
-          this.pageCache.delete(pageIndex);
-          throw wrapError(error, 'OFD_ENTRY_NOT_FOUND', `第 ${pageIndex} 页加载失败`);
-        })
-        .finally(() => {
-          this.pagePending.delete(pageIndex);
-        }),
-    );
-    this.pagePending.set(pageIndex, load);
-    this.pageCache.set(pageIndex, load);
-    return load.wait(signal);
-  }
-
-  /**
-   * 解码单个页面模型、解析页尺寸并合并资源作用域。
-   *
-   * @param pageIndex 页索引。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 页面运行时。
-   */
-  private async loadPageEntry(pageIndex: number, signal?: AbortSignal): Promise<PageEntry> {
-    const ref = this.document.pages[pageIndex];
-    if (!ref || !ref.loc) {
-      throw new OFDError('OFD_ENTRY_NOT_FOUND', `第 ${pageIndex} 页缺少 Content 文件`);
-    }
-    const pageWarning = createPageWarningHandler(this.warnings, pageIndex);
-    const objectActions = new Map<ResourceId, readonly ActionInfo[]>();
-    const pathActions = new Map<string, readonly ActionInfo[]>();
-    const root = await this.readXml(ref.loc, pageWarning, signal);
-    let model = decodePageContent(root, ref.id, ref.loc, {
-      ...this.decodeOptions(pageWarning),
-      collectActions: (node, path, objectId) => {
-        const actions = decodeActions(
-          node,
-          objectId ? { kind: 'object', pageIndex, objectId } : { kind: 'object', pageIndex },
-          this.actionDecodeContext(pageWarning),
-        );
-        if (actions.length === 0) return;
-        if (objectId) objectActions.set(objectId, actions);
-        else pathActions.set(pathKey(path), actions);
-      },
-    });
-
-    // 用文档模板表补齐 TemplateRef.loc；模板页按引用顺序解码。
-    model = { ...model, templates: model.templates.map((template) => this.withTemplateLoc(template)) };
-    const decodedTemplates: PageModel[] = [];
-    const templateAreas: PageAreaCandidate[] = [];
-    for (const template of model.templates) {
-      try {
-        const decoded = await this.loadTemplatePageModel(template, signal);
-        decodedTemplates.push(decoded);
-        templateAreas.push({ id: template.id, area: decoded.area });
-      } catch (error) {
-        const fatal = fatalReadError(error, this.closed, signal);
-        if (fatal) throw fatal;
-        templateAreas.push({ id: template.id });
-        pageWarning({
-          code: 'W_UNSUPPORTED_PAINT',
-          message: `模板页 ${template.id} 加载失败：${errorMessage(error)}`,
-          resourceId: template.id,
-        });
-      }
-    }
-
-    // 页尺寸回退：页面 → 模板（按引用顺序第一个有效 Area）→ CommonData → A4。
-    const resolution = resolvePageArea({
-      // 与 getPageInfos 同一口径：仅有效页 Area 参与回退，缺失/非正不提前 warning。
-      ...(isValidPageArea(model.area) ? { pageArea: model.area } : {}),
-      templateAreas,
-      ...(this.document.commonData?.pageArea
-        ? { commonDataArea: this.document.commonData.pageArea }
-        : {}),
-      onWarning: pageWarning,
-    });
-    model = applyPageArea(model, resolution);
-
-    // 注释文件：DocumentModel.pageAnnotIndex 按页 ID 索引。
-    const annotationFile = this.document.pageAnnotIndex[model.id];
-    if (annotationFile) model = { ...model, annotationFile };
-    if (!annotationFile && this.annotationsIndexError) {
-      pageWarning({
-        code: 'W_ANNOT_EMPTY',
-        message: `注释索引 ${this.annotationsIndexError} 读取失败，本页注释已跳过`,
-      });
-    }
-
-    // 页资源与模板资源（均按 XML/引用顺序）。
-    const pageResources = await Promise.all(
-      model.pageRes.map((path) => this.loadResourceIndex(path, pageWarning, signal)),
-    );
-    const templateResources: ResourceIndex[] = [];
-    for (const template of decodedTemplates) {
-      for (const path of template.pageRes) {
-        templateResources.push(await this.loadResourceIndex(path, pageWarning, signal));
-      }
-    }
-    const resources = this.resourceStore.createPageScope({
-      page: model,
-      document: this.documentResources,
-      pageResources,
-      templateResources,
-      onWarning: pageWarning,
-    });
-    const actions = decodeActions(
-      root,
-      { kind: 'page', pageIndex },
-      this.actionDecodeContext(pageWarning),
-    );
-    if (actions.length > 0) {
-      this.dispatcher.emit('action:page:end', { pageIndex, count: actions.length });
-    }
-    return { model, resources, templates: decodedTemplates, actions, objectActions, pathActions };
-  }
-
-  /**
-   * 解析模板引用的内容文件路径。
-   *
-   * 文档模板表（TemplatePage/BaseLoc）可能指向目录（标准写法）或直接指向 XML；
-   * 先按目录拼 `Content.xml`，不存在时回退到 BaseLoc 本身。
-   *
-   * @param ref 模板引用。
-   * @returns 模板 Content.xml 的包内路径；无法解析时为 undefined。
-   */
-  private templateContentLoc(ref: TemplateRef): string | undefined {
-    if (ref.loc) return ref.loc;
-    const baseLoc = this.document.templatePages[ref.id]?.baseLoc;
-    if (!baseLoc) return undefined;
-    const normalized = baseLoc.replace(/\/+$/, '');
-    if (/\.xml$/i.test(normalized)) return normalized;
-    const candidate = normalized ? `${normalized}/Content.xml` : 'Content.xml';
-    const container = this.containerOrThrow();
-    if (container.has(normalized) && !container.has(candidate)) return normalized;
-    return candidate;
-  }
-
-  /**
-   * 用文档模板表补齐模板引用路径。
-   *
-   * @param ref 页面模型中的模板引用。
-   * @returns 带 `loc` 的新引用（找不到时保持原样）。
-   */
-  private withTemplateLoc(ref: TemplateRef): TemplateRef {
-    if (ref.loc) return ref;
-    const loc = this.templateContentLoc(ref);
-    return loc ? { ...ref, loc } : ref;
-  }
-
-  /**
-   * 解码模板页 Content.xml；按路径缓存。
-   *
-   * @param ref 模板引用。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 模板页模型。
-   * @throws OFD_ENTRY_NOT_FOUND 模板文件缺失/路径无法解析。
-   */
-  private loadTemplatePageModel(ref: TemplateRef, signal?: AbortSignal): Promise<PageModel> {
-    const loc = this.templateContentLoc(ref);
-    if (!loc) {
-      return Promise.reject(
-        new OFDError('OFD_ENTRY_NOT_FOUND', `模板页 ${ref.id} 缺少 BaseLoc`),
-      );
-    }
-    const cached = this.templateCache.get(loc);
-    if (cached) return cached.wait(signal);
-    const load = new SharedLoad<PageModel>(this.closeController.signal, (loadSignal) =>
-      (async (): Promise<PageModel> => {
-        const root = await this.readXml(loc, this.documentWarningHandler, loadSignal);
-        const model = decodePageContent(root, ref.id, loc, this.decodeOptions(this.documentWarningHandler));
-        return { ...model, templates: model.templates.map((template) => this.withTemplateLoc(template)) };
-      })().catch((error: unknown) => {
-        this.templateCache.delete(loc);
-        throw wrapError(error, 'OFD_ENTRY_NOT_FOUND', `模板页 ${ref.id} 解析失败`);
-      }),
-    );
-    this.templateCache.set(loc, load);
-    return load.wait(signal);
-  }
-
-  /**
-   * 读取并解码一个资源 XML；按路径缓存索引。
-   *
-   * @param path 资源 XML 包内路径。
-   * @param onWarning warning 回调。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 资源索引。
-   */
-  private loadResourceIndex(
-    path: string,
-    onWarning: (warning: OFDWarning) => void,
-    signal?: AbortSignal,
-  ): Promise<ResourceIndex> {
-    const cached = this.resourceIndexCache.get(path);
-    if (cached) return cached.wait(signal);
-    const load = new SharedLoad<ResourceIndex>(this.closeController.signal, (loadSignal) =>
-      (async (): Promise<ResourceIndex> => {
-        const root = await this.readXml(path, onWarning, loadSignal);
-        const set = decodePageResources(root, path, this.decodeOptions(onWarning));
-        return resourceSetToIndex(set);
-      })().catch((error: unknown) => {
-        this.resourceIndexCache.delete(path);
-        throw wrapError(error, 'OFD_ENTRY_NOT_FOUND', `资源文件 ${path} 解析失败`);
-      }),
-    );
-    this.resourceIndexCache.set(path, load);
-    return load.wait(signal);
-  }
-
-  /**
-   * 加载页面注释（PageAnnot）；按文件路径缓存。
-   *
-   * @param page 页面模型。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 注释数组；无注释时为空。
-   */
-  private loadAnnotations(page: PageModel, signal?: AbortSignal): Promise<readonly Annotation[]> {
-    const path = page.annotationFile;
-    if (!path) return Promise.resolve([]);
-    const cached = this.annotationCache.get(path);
-    if (cached) return cached.wait(signal);
-    const pageIds = this.document.pages.map((ref) => ref.id);
-    const load = new SharedLoad<readonly Annotation[]>(this.closeController.signal, (loadSignal) =>
-      (async (): Promise<readonly Annotation[]> => {
-        const root = await this.readXml(path, this.documentWarningHandler, loadSignal);
-        return decodeAnnotations(root, pageIds, this.decodeOptions(this.documentWarningHandler));
-      })().catch((error: unknown) => {
-        this.annotationCache.delete(path);
-        throw wrapError(error, 'OFD_ENTRY_NOT_FOUND', `注释文件 ${path} 解析失败`);
-      }),
-    );
-    this.annotationCache.set(path, load);
-    return load.wait(signal);
-  }
-
-  /**
-   * 获取附件模型；无 Attachments.xml 时缓存空数组，多个调用方共享加载。
-   *
-   * @param signal 调用方取消信号；只影响本次等待，不取消共享加载。
-   * @returns 附件模型，保持 XML 顺序。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED。
-   */
-  private async getAttachmentModels(
-    signal?: AbortSignal,
-  ): Promise<readonly AttachmentModel[]> {
-    const cached = this.attachmentsCache;
-    if (cached) return cached;
-    if (!this.document.attachmentsFile) {
-      this.attachmentsCache = [];
-      return [];
-    }
-    let pending = this.attachmentsPending;
-    if (!pending) {
-      pending = new SharedLoad<readonly AttachmentModel[]>(this.closeController.signal, (loadSignal) =>
-        this.loadAttachments(loadSignal),
-      );
-      this.attachmentsPending = pending;
-      this.trackActiveRun(pending.promise);
-      void pending.promise
-        .then(
-          () => undefined,
-          () => undefined,
-        )
-        .finally(() => {
-          if (this.attachmentsPending === pending) this.attachmentsPending = undefined;
-        });
-    }
-    return pending.wait(signal);
-  }
-
-  /**
-   * 读取并解析 Attachments.xml；索引缺失/损坏只 warning 并返回空数组。
-   *
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 附件模型；无附件或读取失败时为空数组。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED。
-   */
-  private async loadAttachments(signal?: AbortSignal): Promise<readonly AttachmentModel[]> {
-    const path = this.document.attachmentsFile;
-    if (!path) return [];
-    let root: XmlNode;
-    try {
-      root = await this.readXml(path, this.documentWarningHandler, signal);
-    } catch (error) {
-      const fatal = fatalReadError(error, this.closed, signal);
-      if (fatal) throw fatal;
-      this.documentWarningHandler({
-        code: 'W_ATTACHMENT_RESOURCE',
-        message: `附件索引 ${path} 加载失败：${errorMessage(error)}`,
-        objectId: path,
-      });
-      this.attachmentsCache = [];
-      return [];
-    }
-    if (this.closed) throw new OFDError('OFD_CLOSED', '文档已关闭');
-    const result = decodeAttachments(root, path, {
-      onWarning: this.documentWarningHandler,
-    });
-    this.attachmentsCache = result;
-    return result;
-  }
-
-  /**
-   * 加载公开签章 XML 条目；只读 XML，不触发 Seal/SignedValue 解码。
-   *
-   * 索引读取失败时 warning 后返回空；单条 Signature.xml 失败时跳过该条。
-   * 结果在成功时写入 `signatureEntriesCache`，由 close 清理。
-   *
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 按 Signatures.xml 顺序的签章条目。
-   * @throws OFDError OFD_CLOSED / OFD_ABORTED。
-   */
-  private async loadSignatureEntries(signal?: AbortSignal): Promise<readonly SignatureEntryInfo[]> {
-    const indexFilePath = this.signatureIndexPath;
-    if (!indexFilePath) return [];
-    this.assertOpen();
-    let indexRoot: XmlNode;
-    try {
-      indexRoot = await this.readXml(indexFilePath, this.documentWarningHandler, signal);
-    } catch (error) {
-      const fatal = fatalReadError(error, this.closed, signal);
-      if (fatal) throw fatal;
-      this.documentWarningHandler({
-        code: 'W_BAD_NUMBER',
-        message: `签章索引 ${indexFilePath} 加载失败：${errorMessage(error)}`,
-        objectId: indexFilePath,
-      });
-      this.signatureEntriesCache = [];
-      return [];
-    }
-    this.assertOpen();
-    const entries = decodeSignaturesIndex(indexRoot, indexFilePath, {
-      onWarning: this.documentWarningHandler,
-    });
-    const pageIds = this.document.pages.map((page) => page.id);
-    const result: SignatureEntryInfo[] = [];
-    for (const entry of entries) {
-      this.assertOpen();
-      let model: SignatureModel;
-      try {
-        const bytes = await this.readSignatureFile(entry.baseLoc, signal);
-        this.assertOpen();
-        model = decodeSignature(parseXml(bytes), entry.baseLoc, {
-          id: entry.id,
-          type: entry.type,
-          pageIds,
-          onWarning: this.documentWarningHandler,
-        });
-      } catch (error) {
-        const fatal = fatalReadError(error, this.closed, signal);
-        if (fatal) throw fatal;
-        this.documentWarningHandler({
-          code: 'W_BAD_NUMBER',
-          message: `Signature ${entry.id} 读取/解析失败：${errorMessage(error)}`,
-          objectId: entry.id,
-          resourceId: entry.id,
-        });
-        continue;
-      }
-      const stamps: SignatureStampInfo[] = model.stamps.map((stamp) => {
-        const info: SignatureStampInfo = {
-          pageId: stamp.pageId,
-          boundary: { ...stamp.boundary },
-        };
-        if (stamp.id !== undefined) info.id = stamp.id;
-        if (stamp.pageIndex !== undefined) info.pageIndex = stamp.pageIndex;
-        if (stamp.clip) info.clip = { ...stamp.clip };
-        return info;
-      });
-      const info: SignatureEntryInfo = {
-        id: model.id,
-        type: model.type,
-        baseLoc: model.baseLoc,
-        references: model.references.map((reference) => ({ fileRef: reference.fileRef })),
-        stamps,
-        hasSignedValue: model.hasSignedValue,
-      };
-      if (model.provider) info.provider = { ...model.provider };
-      if (model.signatureDateTime !== undefined) info.signatureDateTime = model.signatureDateTime;
-      if (model.signedValuePath !== undefined) info.signedValuePath = model.signedValuePath;
-      result.push(info);
-    }
-    this.signatureEntriesCache = result;
-    return result;
-  }
-
-  /**
-   * 加载文档签章集合；按文档缓存，无 Signatures.xml 时返回 undefined。
-   *
-   * 索引/Signature 损坏只 warning 并返回 undefined，不阻断页面打开或渲染。
-   *
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 签章集合；无签章或加载失败时为 undefined。
-   */
-  private getSignatureBundle(signal?: AbortSignal): Promise<SignatureBundle | undefined> {
-    if (!this.signatureIndexPath || !this.signatureLoading) return Promise.resolve(undefined);
-    if (this.signatureBundlePromise) return this.signatureBundlePromise.wait(signal);
-    const indexFilePath = this.signatureIndexPath;
-    const pageIds = this.document.pages.map((ref) => ref.id);
-    const load = new SharedLoad<SignatureBundle | undefined>(
-      this.closeController.signal,
-      (loadSignal) =>
-        (async (): Promise<SignatureBundle> => {
-          const root = await this.readXml(indexFilePath, this.documentWarningHandler, loadSignal);
-          return decodeSignatureBundle(
-            {
-              index: root,
-              indexFilePath,
-              pageIds,
-              readFile: (path) => this.readSignatureFile(path, loadSignal),
-            },
-            { onWarning: this.documentWarningHandler, pageIds },
-          );
-        })().catch((error: unknown) => {
-          const fatal = fatalReadError(error, this.closed, loadSignal);
-          if (fatal) {
-            this.signatureBundlePromise = undefined;
-            throw fatal;
-          }
-          this.documentWarningHandler({
-            code: 'W_BAD_NUMBER',
-            message: `签章索引 ${indexFilePath} 加载失败：${errorMessage(error)}`,
-          });
-          return undefined;
-        }),
-      // 签章集合是文档级共享数据：某一轮页面渲染取消后继续加载，避免取消途中
-      // 把缺少 Seal 的半成品集合写入缓存。
-      { abortWhenUnused: false },
-    );
-    this.signatureBundlePromise = load;
-    return load.wait(signal);
-  }
-
-  /**
-   * 读取签章相关条目：Signature.xml 受 XML 上限约束，Seal.esl 受条目上限约束。
-   *
-   * @param path 包内路径。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 条目字节。
-   */
-  private readSignatureFile(path: string, signal?: AbortSignal): Promise<Uint8Array> {
-    const maxBytes = /\.xml$/i.test(path) ? this.limits.maxXmlBytes : this.limits.maxEntryBytes;
-    return this.containerOrThrow().read(path, {
-      maxBytes,
-      onWarning: this.documentWarningHandler,
-      ...(signal ? { signal } : {}),
-    });
   }
 
   /**
@@ -3676,7 +2201,7 @@ export class OFDDocument {
     pageIndex: number,
     signal?: AbortSignal,
   ): Promise<readonly SignatureStampSource[]> {
-    const bundle = await this.getSignatureBundle(signal);
+    const bundle = await this.signatureService.bundle(signal);
     if (!bundle) return [];
     const result: SignatureStampSource[] = [];
     for (const signature of bundle.signatures) {
@@ -3693,58 +2218,42 @@ export class OFDDocument {
   }
 
   /**
-   * 解码 Seal.esl/SignedValue 中的印章：位图走图片解码，type=ofd 的内嵌 ZIP
-   * 作为独立 OFD 渲染首页到离屏 canvas；按 SealImage 实例缓存。
+   * 解码签章图片：位图交给 `SignatureService`，矢量章转交本类的矢量渲染路径。
    *
    * @param seal Seal 图片元数据。
-   * @returns 解码后的图片；矢量章为 canvas source。
-   * @throws OFDError 无可用解码器/像素超限/矢量 ZIP 无效/渲染失败时。
+   * @returns 解码后的图片。
+   * @throws OFDError 位图解码失败或矢量章渲染失败时。
    */
-  private decodeSeal(seal: SealImage): Promise<DecodedImage> {
-    const cacheKey = seal.cacheKey ?? seal;
-    const cached = this.signatureSealPromises.get(cacheKey);
-    if (cached) return cached;
-    const declared = normalizeSealFormat(seal.type) || detectImageFormat(seal.data, 'Seal.esl');
-    const promise = this.decodeSealBytes(seal, declared, true)
-      .then((decoded) => {
-        this.signatureSealImages.add(decoded);
-        return decoded;
-      })
-      .catch((error: unknown) => {
-        this.signatureSealPromises.delete(cacheKey);
-        throw error;
-      });
-    this.signatureSealPromises.set(cacheKey, promise);
-    return promise;
+  private async decodeSealImage(seal: SealImage): Promise<DecodedImage> {
+    try {
+      return await this.signatureService.sealImage(seal);
+    } catch (error) {
+      if (error instanceof VectorSealError) return this.decodeVectorSealCached(seal);
+      throw error;
+    }
   }
 
   /**
-   * 按指定格式解码签章图片；插件失败且声明格式与魔术字节不符时按魔术字节重试一次。
+   * 解码矢量章并按 Seal 缓存结果，避免骑缝章逐页重复渲染嵌套 OFD。
    *
-   * @param seal 签章图片元数据。
-   * @param format 本次使用的格式（小写）。
-   * @param allowRetry 是否允许按魔术字节纠偏重试。
-   * @returns 解码结果。
+   * @param seal Seal 图片元数据。
+   * @returns 渲染结果；所有权归本类，关闭时释放画布。
    */
-  private async decodeSealBytes(
-    seal: SealImage,
-    format: string,
-    allowRetry: boolean,
-  ): Promise<DecodedImage> {
-    if (format === 'ofd' || isZipData(seal.data)) return this.decodeVectorSeal(seal);
-    try {
-      return await this.decodeImageBytes(seal.data, format);
-    } catch (error) {
-      const detected = detectImageFormat(seal.data, 'Seal.esl');
-      if (!allowRetry || detected === 'unknown' || detected === format) {
+  private decodeVectorSealCached(seal: SealImage): Promise<DecodedImage> {
+    const cacheKey = seal.cacheKey ?? seal;
+    const cached = this.vectorSealPromises.get(cacheKey);
+    if (cached) return cached;
+    const promise = this.decodeVectorSeal(seal)
+      .then((decoded) => {
+        this.vectorSealImages.add(decoded);
+        return decoded;
+      })
+      .catch((error: unknown) => {
+        this.vectorSealPromises.delete(cacheKey);
         throw error;
-      }
-      this.warnings.warn(
-        'W_IMAGE_DECODE',
-        `签章图片按 ${format} 解码失败，改按魔术字节识别为 ${detected} 重试`,
-      );
-      return this.decodeSealBytes(seal, detected, false);
-    }
+      });
+    this.vectorSealPromises.set(cacheKey, promise);
+    return promise;
   }
 
   /**
@@ -3828,426 +2337,8 @@ export class OFDDocument {
   /** 关闭当前文档的签章加载，供矢量章嵌套文档防止递归。 */
   private disableSignatureLoading(): void {
     this.signatureLoading = false;
+    this.signatureService.disable();
   }
-
-  /**
-   * 加载字体面集合：内嵌字体 → FontProvider → defaultFonts → supplementaryFonts。
-   *
-   * 单字体失败只 warning，不影响整页。
-   *
-   * @param resources 本页引用的字体资源（已去重）。
-   * @param signal 取消信号。
-   * @returns 字体资源 ID → 字体面集合。
-   */
-  private async loadFontFaces(
-    resources: readonly FontResource[],
-    signal: AbortSignal,
-  ): Promise<ReadonlyMap<ResourceId, ResolvedFont>> {
-    const result = new Map<ResourceId, ResolvedFont>();
-    await Promise.all(
-      resources.map(async (font) => {
-        if (signal.aborted) return;
-        try {
-          if (font.fontFile) {
-            const bytes = await this.loadFontBytes(font.fontFile, signal);
-            if (bytes) this.fontLibrary.registerEmbedded(font, bytes);
-          }
-          const faces = await this.fontLibrary.resolve(font);
-          if (faces) result.set(font.id, faces);
-        } catch (error) {
-          if (signal.aborted) throw createAbortError(signal.reason);
-          this.documentWarningHandler({
-            code: 'W_FONT_MISSING',
-            message: `字体 ${font.id}（${font.fontName}）加载失败：${errorMessage(error)}`,
-            resourceId: font.id,
-          });
-        }
-      }),
-    );
-    return result;
-  }
-
-  /**
-   * 读取字体文件字节；按路径 LRU + Promise 去重。
-   *
-   * @param path 包内路径。
-   * @param signal 取消信号。
-   * @returns 字体字节；文件缺失/超限时返回 null。
-   */
-  private async loadFontBytes(path: string, signal: AbortSignal): Promise<Uint8Array | null> {
-    const cached = this.fontBytesCache.get(path);
-    if (cached) return cached;
-    let load = this.fontBytesPending.get(path);
-    if (!load) {
-      load = new SharedLoad<Uint8Array>(this.closeController.signal, (loadSignal) => (async (): Promise<Uint8Array> => {
-        throwIfAborted(loadSignal);
-        const bytes = await this.containerOrThrow().read(path, {
-          maxBytes: this.limits.maxFontBytes,
-          onWarning: this.documentWarningHandler,
-          signal: loadSignal,
-        });
-        throwIfAborted(loadSignal);
-        this.fontBytesCache.set(path, bytes);
-        return bytes;
-      })());
-      this.fontBytesPending.set(path, load);
-      void load.promise.then(
-        () => undefined,
-        () => undefined,
-      ).finally(() => {
-        this.fontBytesPending.delete(path);
-      });
-    }
-    try {
-      return await load.wait(signal);
-    } catch (error) {
-      if (error instanceof OFDError && error.code === 'OFD_ABORTED') throw error;
-      return null;
-    }
-  }
-
-  /**
-   * 解码图片资源；按包内路径 LRU + Promise 去重。
-   *
-   * @param resource 图片资源元数据。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns 解码结果。
-   * @throws OFDError 读取/解码失败或超限时（prepare 捕获后 warning 跳过）。
-   */
-  private async decodeImage(resource: ImageResource, signal?: AbortSignal): Promise<DecodedImage> {
-    this.assertOpen();
-    const cached = this.imageCache.get(resource.mediaFile);
-    if (cached) return cached;
-    const pending = this.imagePending.get(resource.mediaFile);
-    if (pending) return pending.wait(signal);
-    const load = new SharedLoad<DecodedImage>(this.closeController.signal, (loadSignal) => (async (): Promise<DecodedImage> => {
-      const bytes = await this.containerOrThrow().read(resource.mediaFile, {
-        maxBytes: this.limits.maxEntryBytes,
-        onWarning: this.documentWarningHandler,
-        signal: loadSignal,
-      });
-      const format =
-        resource.format !== 'unknown'
-          ? resource.format
-          : detectImageFormat(bytes, resource.mediaFile);
-      const decoded = await this.decodeImageBytes(bytes, format);
-      this.imageCache.set(resource.mediaFile, decoded);
-      return decoded;
-    })());
-    this.imagePending.set(resource.mediaFile, load);
-    void load.promise.then(
-      () => undefined,
-      () => undefined,
-    ).finally(() => {
-      this.imagePending.delete(resource.mediaFile);
-    });
-    return load.wait(signal);
-  }
-
-  /**
-   * 用宿主插件/内置解码器/浏览器原生能力解码图片。
-   *
-   * @param bytes 图片字节。
-   * @param format 图片格式。
-   * @returns 解码结果。
-   * @throws OFDError 无解码器、像素超限或解码失败时。
-   */
-  private async decodeImageBytes(bytes: Uint8Array, format: string): Promise<DecodedImage> {
-    const header = readImageSize(bytes, format as ImageResource['format']);
-    if (header && !isWithinImagePixelLimit(header.width, header.height, this.limits.maxImagePixels)) {
-      throw new OFDError(
-        'OFD_LIMIT_EXCEEDED',
-        `${format} 图片 ${header.width}×${header.height} 超过像素上限 ${this.limits.maxImagePixels}`,
-      );
-    }
-
-    const plugin = await resolveImageDecoder(format, this.imageDecoders, {
-      maxPixels: this.limits.maxImagePixels,
-      onWarning: this.documentWarningHandler,
-    });
-    if (plugin) {
-      const decoded = await plugin.decode(bytes);
-      return assertDecodedImage(decoded, this.limits.maxImagePixels, format);
-    }
-
-    if (BROWSER_NATIVE_FORMATS.has(format.toLowerCase())) {
-      const decoded = await this.decodeWithBrowser(bytes, format);
-      if (decoded) return assertDecodedImage(decoded, this.limits.maxImagePixels, format);
-    }
-    throw new OFDError('OFD_IMAGE_DECODE', `缺少 ${format} 图片解码器（当前环境无原生解码能力）`);
-  }
-
-  /**
-   * 浏览器原生图片解码：优先 `createImageBitmap`，回退 `HTMLImageElement`。
-   *
-   * 仅在浏览器/Worker 环境可用；Node 测试必须注入 `ImageDecoderPlugin`。
-   *
-   * @param bytes 图片字节。
-   * @param format 图片格式。
-   * @returns 解码结果；环境不支持时返回 null。
-   */
-  private async decodeWithBrowser(bytes: Uint8Array, format: string): Promise<DecodedImage | null> {
-    const globals = globalThis as unknown as BrowserImageGlobals;
-    // 复制为独立 ArrayBuffer 视图，满足 BlobPart 对非共享缓冲的要求。
-    const copy = new Uint8Array(bytes);
-    const blob = new Blob([copy], { type: mimeTypeOf(format) });
-
-    if (typeof globals.createImageBitmap === 'function') {
-      try {
-        const bitmap = await globals.createImageBitmap(blob);
-        if (bitmap.width > 0 && bitmap.height > 0) {
-          return { width: bitmap.width, height: bitmap.height, data: bitmap, kind: 'source' };
-        }
-      } catch {
-        // 继续尝试 HTMLImageElement。
-      }
-    }
-
-    const documentApi = globals.document;
-    const urlApi = globals.URL;
-    let image: BrowserImageElement | null = null;
-    if (globals.Image) image = new globals.Image();
-    else if (documentApi) image = documentApi.createElement('img');
-    if (!image || !urlApi) return null;
-
-    const objectUrl = urlApi.createObjectURL(blob);
-    try {
-      const loaded = new Promise<void>((resolve, reject) => {
-        image.onload = () => resolve();
-        image.onerror = (event) => reject(event ?? new Error('图片加载失败'));
-      });
-      image.src = objectUrl;
-      await loaded;
-      const width = image.naturalWidth > 0 ? image.naturalWidth : image.width;
-      const height = image.naturalHeight > 0 ? image.naturalHeight : image.height;
-      if (!(width > 0) || !(height > 0)) return null;
-      return { width, height, data: image, kind: 'source' };
-    } catch {
-      return null;
-    } finally {
-      urlApi.revokeObjectURL(objectUrl);
-    }
-  }
-
-  /**
-   * 读取 XML（LRU + 并发去重）。
-   *
-   * @param path 包内路径。
-   * @param onWarning CRC/大小不一致 warning 回调。
-   * @param signal 取消信号；透传给容器读取。
-   * @returns XML 根节点。
-   */
-  private async readXml(
-    path: string,
-    onWarning: (warning: OFDWarning) => void,
-    signal?: AbortSignal,
-  ): Promise<XmlNode> {
-    const cached = this.xmlCache.get(path);
-    if (cached) return cached.node;
-    const pending = this.xmlPending.get(path);
-    if (pending) return pending.wait(signal);
-    const load = new SharedLoad<XmlNode>(this.closeController.signal, (loadSignal) => (async (): Promise<XmlNode> => {
-      const bytes = await this.containerOrThrow().read(path, {
-        maxBytes: this.limits.maxXmlBytes,
-        onWarning,
-        signal: loadSignal,
-      });
-      const node = parseXml(bytes);
-      this.xmlCache.set(path, { node, bytes: bytes.byteLength * 2 });
-      return node;
-    })());
-    this.xmlPending.set(path, load);
-    void load.promise.then(
-      () => undefined,
-      () => undefined,
-    ).finally(() => {
-      this.xmlPending.delete(path);
-    });
-    return load.wait(signal);
-  }
-
-  /**
-   * 构造模型解码选项（颜色空间来自文档级资源索引）。
-   *
-   * @param onWarning warning 回调。
-   * @returns 解码选项。
-   */
-  private decodeOptions(onWarning: (warning: OFDWarning) => void): {
-    onWarning: (warning: OFDWarning) => void;
-    colorSpaces: ReadonlyMap<ResourceId, ColorSpaceDef>;
-    defaultColorSpaceId?: ResourceId;
-  } {
-    return {
-      onWarning,
-      colorSpaces: this.documentResources.colorSpaces,
-      ...(this.documentResources.defaultColorSpace
-        ? { defaultColorSpaceId: this.documentResources.defaultColorSpace }
-        : {}),
-    };
-  }
-}
-
-/**
- * 把页内嵌套路径编码为稳定的字符串键。
- *
- * @param path 从 0 开始的下标序列。
- * @returns 以 `.` 连接的路径键，例如 `0.2.1`。
- */
-function pathKey(path: readonly number[]): string {
-  return path.join('.');
-}
-
-/**
- * 规范化单节点动作条数上限。
- *
- * @param value 配置值，单位：个。
- * @returns 非负整数上限；未配置或非法时返回 undefined（不限制）。
- */
-function normalizeActionsPerNode(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value) || value < 0) return undefined;
-  return Math.floor(value);
-}
-
-/** 音视频单次读取的默认上限：256 MiB（256 × 1024 × 1024 byte）。 */
-const DEFAULT_MEDIA_BYTES = 256 * 1024 * 1024;
-
-/**
- * 规范化正数限制值。
- *
- * @param value 候选值。
- * @param fallback 非法（未定义/非有限/<=0）时的回退值。
- * @returns 合法正数或回退值。
- */
-function normalizePositive(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) return fallback;
-  return value;
-}
-
-/**
- * 规范化音视频资源条数上限。
- *
- * @param value 配置值，单位：个。
- * @returns 非负整数上限；`0` 表示不限制。
- */
-function normalizeMediaResourceCountLimit(value: number | undefined): number {
-  if (value === undefined || !Number.isFinite(value) || value < 0) return 0;
-  return Math.floor(value);
-}
-
-/**
- * 按资源 ID 的数值升序比较，非数字 ID 排在其后按文本比较。
- *
- * @param a 资源 ID。
- * @param b 资源 ID。
- * @returns 比较结果。
- */
-function compareResourceIds(a: ResourceId, b: ResourceId): number {
-  const left = Number(a);
-  const right = Number(b);
-  const leftNumeric = Number.isFinite(left);
-  const rightNumeric = Number.isFinite(right);
-  if (leftNumeric && rightNumeric && left !== right) return left - right;
-  if (leftNumeric !== rightNumeric) return leftNumeric ? -1 : 1;
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-/**
- * 用容器中声明的条目大小补齐音视频资源大小。
- *
- * @param resource 音视频资源定义。
- * @param container 当前容器；已关闭时为 undefined，此时原样返回。
- * @returns 补齐 `sizeBytes`（byte）后的资源；容器未声明大小时原样返回。
- */
-function fillMediaSize(resource: MediaResource, container: VirtualContainer | undefined): MediaResource {
-  const size = container?.stat(resource.mediaFile)?.size;
-  if (size === undefined) return resource;
-  return { ...resource, sizeBytes: size };
-}
-
-/** 附件流式写出的默认单块字节数：64 KiB。 */
-const DEFAULT_ATTACHMENT_CHUNK_BYTES = 64 * 1024;
-
-/**
- * 规范化附件分块大小。
- *
- * @param chunkSize 调用方请求的单块字节数，byte。
- * @returns 合法正整数值；未提供或非法时返回默认 64 KiB。
- */
-function normalizeAttachmentChunkSize(chunkSize: number | undefined): number {
-  if (chunkSize === undefined || !Number.isInteger(chunkSize) || chunkSize <= 0) {
-    return DEFAULT_ATTACHMENT_CHUNK_BYTES;
-  }
-  return chunkSize;
-}
-
-/**
- * 把附件模型转换为公开 API 类型，隐藏包内 FileLoc。
- *
- * @param model 附件模型。
- * @returns 公开附件元信息。
- */
-function toAttachmentInfo(model: AttachmentModel): AttachmentInfo {
-  const info: AttachmentInfo = {
-    id: model.id,
-    name: model.name,
-    visible: model.visible,
-    usage: model.usage,
-  };
-  if (model.format !== undefined) info.format = model.format;
-  if (model.size !== undefined) info.size = model.size;
-  if (model.creationDate !== undefined) info.creationDate = model.creationDate;
-  if (model.modDate !== undefined) info.modDate = model.modDate;
-  if (model.description !== undefined) info.description = model.description;
-  if (model.submissionDate !== undefined) info.submissionDate = model.submissionDate;
-  if (model.isEncrypted !== undefined) info.isEncrypted = model.isEncrypted;
-  const contentType = resolveAttachmentContentType(model);
-  if (contentType !== undefined) info.contentType = contentType;
-  return info;
-}
-
-/** 常见附件格式到 MIME 类型的映射；键为小写格式名。 */
-const ATTACHMENT_MIME_BY_FORMAT: Readonly<Record<string, string>> = Object.freeze({
-  pdf: 'application/pdf',
-  txt: 'text/plain',
-  xml: 'application/xml',
-  json: 'application/json',
-  xmlofd: 'application/xml',
-  html: 'text/html',
-  htm: 'text/html',
-  csv: 'text/csv',
-  zip: 'application/zip',
-  ofd: 'application/ofd',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  bmp: 'image/bmp',
-  webp: 'image/webp',
-  tif: 'image/tiff',
-  tiff: 'image/tiff',
-  svg: 'image/svg+xml',
-  doc: 'application/msword',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xls: 'application/vnd.ms-excel',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  ppt: 'application/vnd.ms-powerpoint',
-  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-});
-
-/**
- * 解析附件 MIME 类型。
- *
- * 优先使用 `Attachment@ContentType`；未声明时按 `format` 查表推断；
- * 两者都不可用时返回 undefined（省略该字段）。
- *
- * @param model 附件模型。
- * @returns MIME 类型；无法确定时 undefined。
- */
-function resolveAttachmentContentType(model: AttachmentModel): string | undefined {
-  if (model.contentType !== undefined) return model.contentType;
-  const format = model.format?.trim().toLowerCase().replace(/^\./, '');
-  if (!format) return undefined;
-  return ATTACHMENT_MIME_BY_FORMAT[format];
 }
 
 /**
@@ -4279,26 +2370,14 @@ function normalizeTextLimit(value: number | undefined, fallback: number): number
 }
 
 /**
- * 构造文本 mm 缓存键；不包含 dpi。
+ * 构造并发图片解码去重键：页索引 + 图片缓存键。
  *
- * 内容过滤签名（`all`/`none`/层与注释白名单）参与键，过滤变化时不能复用旧布局，
- * 否则会出现“画面上隐藏了正文，文本层仍能选中正文”。
- *
- * @param pageIndex 页索引。
- * @param config 规范化文本选项。
- * @returns 缓存键。
+ * @param pageIndex 页索引；-1 表示不归属任何页。
+ * @param key 图片缓存键。
+ * @returns 去重键。
  */
-function textCacheKey(pageIndex: number, config: TextBuildConfig): string {
-  return [
-    pageIndex,
-    config.layerOrder,
-    config.includeChars ? 1 : 0,
-    config.includeAnnotations ? 1 : 0,
-    config.includeInvisible ? 1 : 0,
-    config.maxTextItems,
-    config.maxTextChars,
-    config.contentFilterKey,
-  ].join('\u0000');
+function imagePendingKey(pageIndex: number, key: ImageCacheKey): string {
+  return `${pageIndex}|${key.mediaFile}|${key.width}x${key.height}`;
 }
 
 /**
@@ -4329,85 +2408,6 @@ function normalizeInfoCount(count: number | undefined, remaining: number): numbe
 }
 
 /**
- * 共享加载选项。
- */
-interface SharedLoadOptions {
-  /**
-   * 最后一个等待方取消时是否中止底层加载；默认 true。
-   *
-   * 文档级元数据（如签章集合）设为 false：调用方取消只结束本次等待，后台加载
-   * 继续完成并缓存，避免取消途中留下半成品或让下一次渲染再次失败。
-   */
-  readonly abortWhenUnused?: boolean;
-}
-
-/**
- * 共享加载：底层读取只受 close/内部 controller 控制，调用方 signal 只影响本次等待。
- *
- * 多个调用方共享同一 promise；仅当最后一个等待方取消且加载尚未完成时，才中止
- * 底层读取，避免单个调用方取消误伤其他调用方。
- */
-class SharedLoad<T> {
-  /** 内部取消控制器；只由 close 或“最后一个等待方取消”触发。 */
-  readonly controller = new AbortController();
-  private waiters = 0;
-  private settled = false;
-  /** 最后一个等待方取消时是否中止底层加载。 */
-  private readonly abortWhenUnused: boolean;
-  /** 底层加载 promise（共享）。 */
-  readonly promise: Promise<T>;
-
-  /**
-   * @param closeSignal 文档关闭信号。
-   * @param start 启动底层加载；接收内部 signal，不得使用调用方 signal。
-   * @param options 共享加载选项。
-   */
-  constructor(
-    closeSignal: AbortSignal,
-    start: (signal: AbortSignal) => Promise<T>,
-    options: SharedLoadOptions = {},
-  ) {
-    this.abortWhenUnused = options.abortWhenUnused ?? true;
-    const onClose = (): void => this.controller.abort(closeSignal.reason);
-    if (closeSignal.aborted) this.controller.abort(closeSignal.reason);
-    else closeSignal.addEventListener('abort', onClose, { once: true });
-    this.promise = start(this.controller.signal).finally(() => {
-      this.settled = true;
-      closeSignal.removeEventListener('abort', onClose);
-    });
-  }
-
-  /**
-   * 等待本次加载；调用方 signal 只取消本次等待。
-   *
-   * @param signal 调用方取消信号。
-   * @returns 加载结果。
-   * @throws OFDError 取消时 OFD_ABORTED；加载失败时原始错误。
-   */
-  wait(signal?: AbortSignal): Promise<T> {
-    this.waiters += 1;
-    let released = false;
-    const release = (): void => {
-      if (released) return;
-      released = true;
-      this.waiters -= 1;
-      if (this.abortWhenUnused && this.waiters === 0 && !this.settled) this.controller.abort();
-    };
-    if (signal) {
-      if (signal.aborted) {
-        release();
-      } else {
-        signal.addEventListener('abort', release, { once: true });
-      }
-    }
-    return waitForAbort(this.promise, signal).finally(() => {
-      signal?.removeEventListener('abort', release);
-      release();
-    });
-  }
-}
-
-/**
  * 判断读取错误是否为取消/关闭等“终止性”错误。
  *
  * 页面尺寸、模板、附件、签章等路径会在读取失败时 warning 后回退；但取消与
@@ -4429,39 +2429,6 @@ function fatalReadError(
     return error;
   }
   return undefined;
-}
-
-/**
- * 等待 promise，同时让单个调用方的 signal 只影响本次等待。
- *
- * @param promise 共享准备流程。
- * @param signal 调用方取消信号。
- * @returns promise 结果。
- * @throws OFDError signal 中止时 OFD_ABORTED。
- */
-function waitForAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(createAbortError(signal.reason));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      cleanup();
-      reject(createAbortError(signal.reason));
-    };
-    const cleanup = (): void => {
-      signal.removeEventListener('abort', onAbort);
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        cleanup();
-        resolve(value);
-      },
-      (error: unknown) => {
-        cleanup();
-        reject(error);
-      },
-    );
-  });
 }
 
 /**
@@ -4567,164 +2534,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** 规范化导出 DPI；非有限或 <=0 回退 96。 */
-function normalizeExportDpi(dpi: number | undefined): number {
-  return dpi !== undefined && Number.isFinite(dpi) && dpi > 0 ? dpi : DEFAULT_EXPORT_DPI;
-}
-
-/** 规范化导出格式；缺省 png，未知格式报不支持。 */
-function normalizeExportFormat(format: PageImageFormat | undefined): PageImageFormat {
-  if (format === undefined) return 'png';
-  if (format === 'png' || format === 'jpeg' || format === 'webp') return format;
-  throw new OFDError('OFD_RENDERER_UNSUPPORTED', `不支持的页面图片格式：${String(format)}`);
-}
-
-/** 规范化 JPEG/WebP 质量；非法值回退 0.92 并夹取到 0..1，PNG 固定 1。 */
-function normalizeExportQuality(
-  quality: number | undefined,
-  format: PageImageFormat,
-): number {
-  if (format === 'png') return 1;
-  if (quality === undefined || !Number.isFinite(quality)) return DEFAULT_EXPORT_QUALITY;
-  return Math.min(1, Math.max(0, quality));
-}
-
-/** 导出旋转角度；与公开类型一致。 */
-type ExportRotation = 0 | 90 | 180 | 270;
-
-/**
- * 在导出画布上应用旋转；调用方负责 save/restore。
- *
- * @param context 输出画布上下文。
- * @param rotation 旋转角度，顺时针。
- * @param width 输出宽，设备像素。
- * @param height 输出高，设备像素。
- */
-function applyExportRotation(
-  context: CanvasRenderingContext2DLike,
-  rotation: Exclude<ExportRotation, 0>,
-  width: number,
-  height: number,
-): void {
-  switch (rotation) {
-    case 90:
-      context.translate(width, 0);
-      context.rotate(Math.PI / 2);
-      break;
-    case 180:
-      context.translate(width, height);
-      context.rotate(Math.PI);
-      break;
-    case 270:
-      context.translate(0, height);
-      context.rotate(-Math.PI / 2);
-      break;
-  }
-}
-
-/**
- * 重置导出画布状态并填充背景；`null` 表示保持透明。
- *
- * @param context 画布上下文。
- * @param width 画布宽，设备像素。
- * @param height 画布高，设备像素。
- * @param background CSS 背景色或 null。
- */
-function fillExportBackground(
-  context: CanvasRenderingContext2DLike,
-  width: number,
-  height: number,
-  background: string | null,
-): void {
-  context.setTransform(1, 0, 0, 1, 0, 0);
-  context.globalAlpha = 1;
-  context.globalCompositeOperation = 'source-over';
-  context.clearRect(0, 0, width, height);
-  if (background !== null) {
-    context.fillStyle = background;
-    context.fillRect(0, 0, width, height);
-  }
-}
-
-/** 页面图片格式对应的 MIME。 */
-function mimeOfPageImageFormat(format: PageImageFormat): PageImageMime {
-  switch (format) {
-    case 'png':
-      return 'image/png';
-    case 'jpeg':
-      return 'image/jpeg';
-    case 'webp':
-      return 'image/webp';
-  }
-}
-
-/**
- * 解析导出背景：默认白底；PNG null 透明，JPEG/WebP null 视为白底。
- *
- * @param context 导出画布上下文，用于 CSS 颜色有效性探测。
- * @param background 请求的背景色。
- * @param format 输出格式。
- * @returns CSS 颜色字符串；null 表示保持透明。
- */
-function resolveExportBackground(
-  context: CanvasRenderingContext2DLike,
-  background: string | null | undefined,
-  format: PageImageFormat,
-): string | null {
-  if (background === null) return format === 'png' ? null : '#ffffff';
-  if (typeof background !== 'string' || background.trim() === '') return '#ffffff';
-  return isCssColor(context, background) ? background : '#ffffff';
-}
-
-/**
- * 探测 Canvas 是否接受某个 CSS 颜色；避免无效值沿用旧 fillStyle。
- *
- * Canvas 对非法 fillStyle 赋值会保留旧值；用两个哨兵颜色可区分“非法”与
- * “颜色本身恰好等于哨兵”。
- */
-function isCssColor(context: CanvasRenderingContext2DLike, value: string): boolean {
-  const first = '#010203';
-  const second = '#040506';
-  try {
-    context.fillStyle = first;
-    context.fillStyle = value;
-    if (normalizeFillStyle(context.fillStyle) !== first) return true;
-    context.fillStyle = second;
-    context.fillStyle = value;
-    return normalizeFillStyle(context.fillStyle) !== second;
-  } catch {
-    return false;
-  }
-}
-
-/** 归一化 fillStyle 的字符串形式；非字符串返回空串。 */
-function normalizeFillStyle(value: unknown): string {
-  return typeof value === 'string' ? value.trim().toLowerCase() : '';
-}
-
-/** 校验编码器结果为非空 Uint8Array。 */
-function ensureEncodedBytes(value: unknown, message: string): Uint8Array {
-  if (!(value instanceof Uint8Array) || value.byteLength === 0) {
-    throw new OFDError('OFD_RENDERER_UNSUPPORTED', message);
-  }
-  return value;
-}
-
-/** 读取 Blob 字节；非 Blob 或空结果统一报不支持。 */
-async function blobToBytes(blob: Blob | null): Promise<Uint8Array> {
-  if (!blob || typeof (blob as { arrayBuffer?: unknown }).arrayBuffer !== 'function') {
-    throw new OFDError('OFD_RENDERER_UNSUPPORTED', '编码器未返回有效 Blob');
-  }
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  return ensureEncodedBytes(bytes, '编码器返回空图片');
-}
-
-/** 构造编码阶段错误；保留原始 cause。 */
-function encodeExportError(message: string, cause?: unknown): OFDError {
-  if (cause === undefined) return new OFDError('OFD_RENDERER_UNSUPPORTED', message);
-  return new OFDError('OFD_RENDERER_UNSUPPORTED', `${message}：${errorMessage(cause)}`, { cause });
-}
-
 /**
  * 从显式 H5 渲染器提取 createCanvas，兼容 t56 之前只传 renderer 的宿主。
  *
@@ -4749,14 +2558,35 @@ function isZipData(data: Uint8Array): boolean {
 }
 
 /**
- * 归一化 Seal.esl 中记录的图片格式名。
+ * 解析统一页窗口。
  *
- * @param type Seal 图片格式（例如 PNG/JPG）。
- * @returns 引擎图片格式名；空值原样返回。
+ * 优先使用新配置 `pageWindow`；未提供时取旧配置
+ * `pageModels` / `textPages` / `preparedPages` 中显式值的最小值，保持兼容。
+ *
+ * @param cache 宿主覆盖的缓存配置。
+ * @returns 页数；0 表示不限制。
  */
-function normalizeSealFormat(type: string): string {
-  const normalized = type.trim().toLowerCase();
-  if (normalized === 'jpg' || normalized === 'jpe') return 'jpeg';
-  if (normalized === 'tif') return 'tiff';
-  return normalized;
+function resolvePageWindow(cache: Partial<CacheOptions> | undefined): number {
+  if (!cache) return DEFAULT_CACHE_OPTIONS.pageWindow;
+  if (cache.pageWindow !== undefined) return normalizePageWindow(cache.pageWindow);
+  const legacy: number[] = [];
+  for (const value of [cache.pageModels, cache.textPages, cache.preparedPages]) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      legacy.push(value);
+    }
+  }
+  if (legacy.length === 0) return DEFAULT_CACHE_OPTIONS.pageWindow;
+  return normalizePageWindow(Math.min(...legacy));
+}
+
+/**
+ * 归一化页面窗口。
+ *
+ * @param value 页数；非法值按默认值处理。
+ * @returns 页数；0 表示不限制。
+ */
+function normalizePageWindow(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_CACHE_OPTIONS.pageWindow;
+  if (value <= 0) return 0;
+  return Math.floor(value);
 }

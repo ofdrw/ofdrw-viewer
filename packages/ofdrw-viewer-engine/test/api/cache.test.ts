@@ -41,6 +41,49 @@ describe('DisposableLruCache', () => {
     expect(cache.stats()).toEqual({ entries: 0, bytes: 0 });
   });
 
+  it('单条超过字节预算时不写入缓存，交由调用方持有', () => {
+    const disposed: string[] = [];
+    const cache = new DisposableLruCache<string, string>({
+      maxBytes: 4,
+      sizeOf: (value) => value.length,
+      dispose: (value) => disposed.push(value),
+    });
+    cache.set('small', 'ab');
+    // 单条 6 字节 > 预算 4 字节：不插入，也不释放（释放由调用方负责）。
+    expect(cache.set('huge', 'abcdef')).toBe(false);
+    expect(cache.has('huge')).toBe(false);
+    expect(cache.has('small')).toBe(true);
+    expect(disposed).toEqual([]);
+    expect(cache.stats()).toEqual({ entries: 1, bytes: 2 });
+  });
+
+  it('正常写入返回 true；peek 不刷新最近使用顺序', () => {
+    const cache = new DisposableLruCache<string, string>({
+      maxEntries: 1,
+      sizeOf: () => 1,
+    });
+    expect(cache.set('a', 'A')).toBe(true);
+    expect(cache.peek('a')).toBe('A');
+    expect(cache.set('b', 'B')).toBe(true);
+    // peek 不刷新顺序：a 仍是最久未使用，写入 b 后被淘汰。
+    expect(cache.has('a')).toBe(false);
+  });
+
+  it('take 移除条目但不触发释放', () => {
+    const disposed: string[] = [];
+    const cache = new DisposableLruCache<string, string>({
+      maxEntries: 2,
+      sizeOf: () => 1,
+      dispose: (value) => disposed.push(value),
+    });
+    cache.set('a', 'A');
+    expect(cache.take('a')).toBe('A');
+    expect(cache.has('a')).toBe(false);
+    expect(cache.take('missing')).toBeUndefined();
+    expect(disposed).toEqual([]);
+    expect(cache.stats()).toEqual({ entries: 0, bytes: 0 });
+  });
+
   it('重新写入同键先释放旧值', () => {
     const disposed: string[] = [];
     const cache = new DisposableLruCache<string, string>({

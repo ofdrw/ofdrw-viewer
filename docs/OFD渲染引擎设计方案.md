@@ -173,15 +173,40 @@ M_page = S(dpi / 25.4) × T(-PhysicalBox.x, -PhysicalBox.y)
 | BlendMode | 当前不解析 OFD 1.1 的扩展混合模式，按 Canvas 默认 `source-over` 绘制；`W_BLEND_MODE` 码保留，但当前绘制路径没有触发点 |
 | 未识别属性/元素 | 忽略；影响可见结果时按具体图元 warning 或跳过，不使整页失败 |
 
-## 4. 总体架构与依赖
+## 4. 总体架构、模块职责与依赖
 
-### 4.1 包内分层
+### 4.1 设计原则
+
+- **`OFDDocument` 只做协调者**：持有生命周期资源（容器、渲染器、字体库、事件），编排模块顺序，实现公共 API 门面；不实现页面加载、图片解码、文本构建等业务逻辑。
+- **生产与存储分离**：`PageLoader` / `ImageLoader` / `TextBuilder` 只“生产”页面资源，返回结果、不持有缓存；`PageStore` 只“存储”，管理生命周期与预算，不读文件、不解码、不构建。
+- **单一职责与低耦合**：模块构造参数只包含完成职责所需的输入；模块之间不互相 import，只依赖 `document` 注入的端口（`readEntry`、`getEntry`、`createLoader`）。
+- **显式机制暴露内部信息**：通过 `releasePage()`、`invalidate()` 等受控方法暴露，不直接暴露内部字段。
+- **依赖注入**：`XmlStore`、`RenderScheduler`、`SharedLoad` 由文档创建并注入，模块可单独测试。
+
+### 4.2 模块清单
+
+| 模块 | 职责 | 构造依赖 | 对外机制 |
+| --- | --- | --- | --- |
+| `OFDDocument`（api/document.ts） | 协调者：生命周期、公共 API、事件、编排 | 容器、渲染器、字体库、limits、cache | 公共 API |
+| `PageStore`（api/page-store.ts） | 页面资源容器：entry / 页尺寸 / 图片 / bundle / 文本；页窗口与预算 | `pageWindow`、`imageBytes` | get / set / pin / release / clear |
+| `PageLoader`（api/page-loader.ts） | 页面数据加载：模型 / 模板 / 资源索引 / 注释 / 页尺寸 | documentModel、xml、readEntry、resourceStore、shared、warnings 等 | `load` / `getPageInfo` / `loadTemplatePageModel` / `loadAnnotations` |
+| `ImageLoader`（api/image-loader.ts） | 图片字节 → 解码 → 显示尺寸降采样 | readEntry、decoders、maxImagePixels、createCanvas、warnings | `decode(resource, target, signal)` |
+| `TextBuilder`（api/text-builder.ts） | 页模型 → preparePage → 文本 mm | entryProvider、createLoader、strictImageCtm、warnings | `build(pageIndex, config, signal)` |
+| `ExportService`（api/export-service.ts） | 整页导出：离屏画布、旋转、编码 | render 回调、limits、warnings、encodeImage | `exportPage(pageIndex, pageSize, options)` |
+| `XmlStore`（api/xml-store.ts） | XML 读取与解析缓存 | read、closeSignal、maxBytes | read / clear / stats |
+| `RenderScheduler`（api/render-scheduler.ts） | Canvas 串行、任务追踪、取消 | 无 | enqueue / track / abort / settle |
+| `SharedLoad`（api/shared-load.ts） | 并发加载去重原语 | closeSignal | wait |
+| `FontService`（api/font-service.ts） | 字体清单、字节缓存与字体面加载 | documentResources、entries、limits、library、cacheBytes | `resources` / `loadFaces` / `dispose` |
+| `AttachmentService`（api/attachment-service.ts） | 附件 / 媒体读取与限制 | readEntry、limits | list / read / size |
+| `SignatureService`（api/signature-service.ts） | 签章索引与 Seal 解码 | xml、readEntry、decoders | entries / signedValue / decodeSeal |
+| `ActionService`（api/action-service.ts） | 动作查询与几何 | documentModel、pageIdIndex | 查询方法 |
+
+> `PageLoader` / `ImageLoader` / `TextBuilder` / `AttachmentService` / `MediaService` / `SignatureService` / `ActionService` / `ExportService` 已按本方案拆分完成；`document` 只保留生命周期、公共 API 门面与跨模块编排。
+
+底层分层（与 OFD 模型无关的通用能力）：
 
 ```
-api/           公共门面：OFDDocument、OFDPage、RenderTask、viewport、warning、cache
-  ↓
 render/        页面准备、绘制顺序、对象/文字/图片/复合/底纹/注释
-  ↓
 resource/      页级资源作用域、资源缓存
 style/         DrawParam、继承、颜色/渐变解析
 font/          字体库、字体面、字形、逐字形回退
@@ -194,32 +219,50 @@ common/        矩阵、颜色、LRU、显示列表、公共类型
 renderer/      Canvas 2D 渲染器、Gouraud 光栅化、录制渲染器
 ```
 
-`api` 依赖内部各层；`render` 不依赖 `api`、`container`、`xml`，只消费模型、资源 bundle 和 `Renderer`；`renderer` 只依赖 `common` 与公共错误工具 `errors`，不认识 OFD 模型；`model` 不引用 `render`/`renderer`/Canvas；`platform` 不反向依赖 `api`。这些边界由 `test/smoke/import-boundaries.test.ts` 做快速回归，根测试另做 AST 级依赖检查。
+`render` 不依赖 `api`、`container`、`xml`，只消费模型、资源 bundle 和 `Renderer`；`renderer` 只依赖 `common` 与 `errors`，不认识 OFD 模型；`model` 不引用 `render` / `renderer` / Canvas；`platform` 不反向依赖 `api`。这些边界由 `test/smoke/import-boundaries.test.ts` 做快速回归。
 
-### 4.2 数据流
+### 4.3 依赖规则
+
+```
+OFDDocument
+  ├─ PageStore        （存储）
+  ├─ PageLoader       （生产页面数据）
+  ├─ ImageLoader      （生产图片）
+  ├─ TextBuilder      （生产文本）
+  ├─ ExportService    （导出/编码）
+  ├─ XmlStore
+  ├─ RenderScheduler
+  └─ FontService / AttachmentService / SignatureService / ActionService
+
+生产层 → 端口（readEntry / xml / getEntry / createLoader）
+生产层 ✗→ PageStore（不写缓存）
+PageStore ✗→ I/O、解码器、页模型（只存不产）
+模块之间 ✗→ 互相 import
+```
+
+- 生产层不感知页窗口与预算；是否写入缓存由 `document` 决定。
+- `PageStore` 不感知容器、XML、解码器；释放图片只调用注入的 `dispose`。
+- `document` 负责跨模块一致性：页窗口淘汰时同时释放 entry、图片、bundle、文本。
+
+### 4.4 数据流（协调者视角）
 
 **打开文档**
 
 ```
-OFDSource
-  → VirtualContainer（默认 ZIP，或宿主注入）
-  → OFD.xml / Document.xml
-  → 页树、公共资源、文档元数据
-  → OFDDocument
+OFDSource → VirtualContainer → OFD.xml / Document.xml → 页树、资源、元数据
+→ OFDDocument
+   创建 XmlStore、PageLoader、ImageLoader、TextBuilder、PageStore、RenderScheduler
+   打开阶段只读入口 XML 与页信息
 ```
-
-打开阶段只读入口 XML 和必要的页信息；页面内容、模板、字体、图片和注释在首次使用时加载。
 
 **渲染一页**
 
 ```
 OFDPage.render
-  → getPageEntry（页面模型 + 页级资源作用域）
-  → preparePage
-      模板、注释、签章、字体、图片、复合资源、底纹单元
-      样式结算、显示列表构建
+  → document：PageStore.getEntry ?? PageLoader.load → PageStore.setEntry
+  → PageStore.getBundle 命中且 dpi 相等则复用
+  → 否则 preparePage（隐式准备不写回 store，避免覆盖 page.prepare 的 bundle）
   → drawPage（同步）
-      页面矩阵/裁剪 → 图层顺序 → 对象绘制 → 注释 → 签章
   → Renderer → 宿主 Canvas
 ```
 
@@ -227,16 +270,33 @@ OFDPage.render
 
 ```
 OFDPage.getTextContent
-  → 页模型 + 资源
-  → 以默认 96 DPI 构建 mm 文本布局
-  → 缓存 mm 结果
-  → 按请求 DPI 转成 px 返回
+  → PageStore.getText ?? TextBuilder.build → PageStore.setText
+  → 按请求 DPI 转 px 返回
+```
+
+**导出整页**
+
+```
+OFDPage.exportImage
+  → document.exportPage（ExportService）
+  → 创建离屏画布 → render 回调（document.renderPage）
+  → 旋转/背景/编码 → PageImageResult
+```
+
+**解码图片**
+
+```
+PageLoader / ImageLoader
+  → readEntry → 解码 → 按显示尺寸降采样
+  → document：PageStore.setImage（页 + 尺寸桶）
 ```
 
 文本层不创建 Canvas、不调用 Canvas 文字 API，也不改变页面绘制结果；详细坐标/字符规则见 [text-content-api](text-content-api.md)。
 
-### 4.3 关键设计取舍
+### 4.5 关键设计取舍
 
+- **协调者不实现业务**：`OFDDocument` 只做编排与门面；页面加载、图片解码、文本构建分别在独立模块中实现，可单独测试。
+- **资源与生产分离**：同一份资源（图片 / 文本 / bundle）由 store 统一释放，避免多套缓存生命周期错位。
 - **sax 流式解析 + 轻量节点树**：避免完整 DOM 和 XPath，降低内存与攻击面；命名空间前缀在节点名中丢弃。
 - **模型与渲染分离**：模型是只读普通对象，不持有 Canvas、字体面或解码图片；渲染阶段可重复执行。
 - **准备/绘制两段式**：异步资源加载、样式结算和显示列表构建集中在准备阶段，绘制阶段同步执行，便于取消、复用和自定义渲染器。
@@ -288,6 +348,7 @@ XML 层封装 `saxes`，目标是安全、可预测地读取 OFD XML，而不是
 - 空 XML、多个根节点、语法错误抛 `OFD_XML_PARSE`。
 - 标准中的常见拼写错误在解析时同时写入规范名：`LincWidth`→`LineWidth`、`Scrif`→`Scrim`、`CodecPosition`→`CodePosition`、`CodecCount`→`CodeCount`。
 - 数值读取统一走容错函数：非法数字 warning 后使用回退值，不因单个属性中断整页。
+- 读取与解析缓存由 `XmlStore` 统一负责：按包内路径缓存节点树，并发读取共享一次加载；页面、模板、资源索引、注释与签章都通过它读取。
 
 ### 5.4 模型、页树与资源作用域
 
@@ -316,8 +377,8 @@ XML 层封装 `saxes`，目标是安全、可预测地读取 OFD XML，而不是
 
 ### 5.6 图片资源
 
-- 图片资源按 `mediaFile` 解析；同一路径的解码结果按字节预算缓存，淘汰时调用 `close()` 释放 `ImageBitmap` 等资源。
-- 头部解析先识别 PNG/JPEG/WebP/BMP/GIF/JBIG2/TIFF，读取宽高并按 `maxImagePixels` 提前拒绝超大图。
+- 图片资源按 `mediaFile` 解析；解码结果按「页索引 + 显示尺寸桶」缓存，页窗口淘汰时整页释放并调用 `close()` 释放 `ImageBitmap` 等资源。
+- 头部解析先识别 PNG/JPEG/WebP/BMP/GIF/JBIG2/TIFF，读取宽高用于按显示尺寸降采样；不再按原图像素拒绝，实际可解码上限交给浏览器/宿主解码器（`maxImagePixels` 设为正数时才作为额外兜底）。
 - PNG/JPEG/WebP/BMP 使用平台解码能力或内置路径；GIF 解码第一帧；JBIG2/TIFF 使用动态加载的内置插件，宿主也可以通过 `imageDecoders` 注入。
 - 解码失败上报 `W_IMAGE_DECODE` 或 `W_JBIG2_DECODE` 并跳过该图片；替换图缺失时回退主图。
 - 图片绘制始终使用单位正方形 + 当前对象变换；替换图在 `dpi > 200` 时按 `auto` 模式优先，`always`/`never` 可显式控制。
@@ -331,12 +392,14 @@ XML 层封装 `saxes`，目标是安全、可预测地读取 OFD XML，而不是
 1. **模板**：并行加载页面引用的模板页；单个失败 warning 后跳过，不按数组位置回退到其他模板。
 2. **注释与签章**：读取 `PageAnnot` 静态外观和 `StampAnnot`/`Seal.esl`；失败只影响对应块。
 3. **资源收集**：遍历页面对象、模板、复合资源、底纹单元和 DrawParam `Relative` 链，收集字体、图片、DrawParam 和底纹。
-4. **字体/图片加载**：字体按资源 ID 建 `FontFaceSet`；图片解码为 `DecodedImage`，绘制期再按渲染器创建句柄。缺失资源 warning 后继续。
+4. **字体/图片加载**：字体按资源 ID 建 `FontFaceSet`；图片由 `ImageLoader` 按显示尺寸解码为 `DecodedImage`（解码结果由 `PageStore` 持有），绘制期再按渲染器创建句柄。缺失资源 warning 后继续。
 5. **样式结算**：为每个对象计算 `ResolvedStyle`，结果写入页面 bundle；`DrawParam` 环/深度、颜色/渐变降级在此产生 warning。
 6. **独立块构建**：注释、复合对象、底纹单元构建为 `IndependentBlock`/`DisplayList`；含 alpha 合成或动态内容的块标记为动态，绘制期递归。
 7. **延迟图片**：底纹 tile 等准备阶段没有目标渲染器的位置使用延迟句柄，绘制期按实际渲染器和 DPI 物化。
 
 准备阶段可取消：每个资源加载和阶段边界检查 signal；取消抛 `OFD_ABORTED`，已产生的临时对象由调用方/lifecycle 释放。
+
+准备阶段的输入由 `document` 编排：页模型来自 `PageStore`（未命中时由 `PageLoader` 加载并写回），图片来自 `ImageLoader`，字体来自字体层；`preparePage` 本身不持有缓存。
 
 ### 6.2 绘制阶段
 
@@ -446,7 +509,7 @@ engine 不调用 Canvas 文字 API，而是把文字转成字形轮廓路径后�
 - 蒙版由渲染器用 `destination-in` 合成；engine 不创建宿主可见的 scratch canvas。
 - 替换图在 `dpi > 200` 的 `auto` 模式下优先使用，`always`/`never` 可覆盖；替换图未解码时回退主图并 warning。
 - 图片平滑默认开启；边框线宽为 0 时不画，圆角/虚线使用 `Boundary` 空间单位。
-- 超大图片在解码前按头部宽高和 `maxImagePixels` 拒绝。画布尺寸不设默认上限，由调用方按自身预算决策。
+- 图片按显示尺寸降采样解码，不按原图像素拒绝；极端尺寸由浏览器/宿主解码器兜底。画布尺寸不设默认上限，由调用方按自身预算决策。
 
 ### 7.4 复合对象、独立块与底纹
 
@@ -525,20 +588,23 @@ warning 和错误都不改变返回值结构；调用方需要根据 warning 决
 
 ### 9.1 缓存层级
 
-| 缓存 | 键 | 预算/上限 | 释放 |
-| --- | --- | --- | --- |
-| XML | 包内路径 | `cache.xmlBytes`，默认 16 MiB | 丢弃节点树；按字节估算 |
-| 字体字节 | 包内路径 | `cache.fontBytes`，默认 64 MiB | 丢弃 `Uint8Array` |
-| 解码图片 | 图片 `mediaFile` | `cache.imageBytes`，默认 64 MiB | 淘汰时调用 `close()` |
-| 页面模型 | 页索引 | `cache.pageModels`，默认 8 页 | 丢弃页模型/资源作用域；进行中的加载有独立 pending |
-| 文本层 mm 布局 | 页索引 + 文本配置（不含 DPI） | `cache.textPages`，默认 4 页 | 丢弃 mm 布局；px 换算在返回时进行 |
-| 字形轮廓 | 字体面 + 字形 ID | 固定 20,000 条 | 进程级共享；丢弃轮廓路径，close 不清空 |
+| 缓存 | 模块 | 键 | 预算/上限 | 释放 |
+| --- | --- | --- | --- | --- |
+| XML 解析 | `XmlStore` | 包内路径 | `cache.xmlBytes`，默认 16 MiB | 丢弃节点树；按字节估算 |
+| 页面资源窗口 | `PageStore` | 页索引 | `cache.pageWindow`，默认 5 页；0 表示不限制 | 窗口外整页释放：entry、图片、bundle、文本 |
+| 解码图片 | `PageStore` | 页索引 + `mediaFile` + 显示尺寸桶 | `cache.imageBytes`，默认 256 MiB；窗口内软裁剪 | 页窗口淘汰/预算裁剪时释放并 `close()` |
+| 文本层 mm 布局 | `PageStore` | 页索引 + 文本配置（不含 DPI） | 受 `cache.pageWindow` 控制 | 随页释放；px 换算在返回时进行 |
+| 字体字节 | 字体层 | 包内路径 | `cache.fontBytes`，默认 64 MiB | 丢弃 `Uint8Array` |
+| 字形轮廓 | 字体层 | 字体面 + 字形 ID | 固定 20,000 条（硬编码，不随 `CacheOptions` 配置） | 进程级共享；丢弃轮廓路径，close 不清空 |
 
 - 字节预算为 0 时表示不限制；条目预算为 0 时表示不限制。生产环境不建议把字节预算设为 0。
-- XML、字体字节、图片、页面模型、文本 mm 等文档级 LRU 按文档实例隔离；`close()` 清空这些缓存并释放可释放资源。字形轮廓缓存是进程级共享对象，`close()` 不清空它，只按固定 20,000 条自然淘汰。
-- 图片缓存淘汰会调用 `close()`，避免 `ImageBitmap` 长期占用显存；字体/XML 缓存直接丢弃引用。
-- 页面模型缓存与页级 `SharedLoad` 配合：同一页的并发 `getPage` 共享一次加载，失败时删除缓存项。
-- `page.prepare` 生成的 bundle 另存，当前不参与 `pageModels` 淘汰，直到 `document.close()` 才清空；对大量页显式 prepare 会保留相应内存。
+- **生产层不持有缓存**：`PageLoader`、`ImageLoader`、`TextBuilder` 只返回结果，是否写入 `PageStore` 由 `document` 决定；避免“加载模块各自缓存”导致生命周期分散。
+- **`PageStore` 只做存储**：不读文件、不解码、不构建；窗口淘汰与图片预算裁剪集中在一处，页模型、图片、bundle、文本一次释放。
+- 页面资源窗口 `cache.pageWindow` 统一控制页模型、图片、prepare bundle 与文本的保留页数，默认 5；窗口外整页释放，避免各缓存生命周期错位。`pageModels` / `textPages` / `preparedPages` 保留为兼容别名：未设置 `pageWindow` 时取它们显式值的最小值。
+- 图片缓存按页归属：同一页同一资源只保留最新显示尺寸。
+- 图片预算只是软上限：窗口内页始终保留，超出预算不失败，也不会为了达标淘汰正在使用的图片。
+- 图片释放会调用 `close()`，避免 `ImageBitmap` 长期占用显存；字体/XML 缓存直接丢弃引用。
+- `document.close()` 清空全部文档级缓存并释放可释放资源；字形轮廓缓存进程级共享，不随 close 清空。
 
 ### 9.2 并发
 
@@ -554,12 +620,14 @@ warning 和错误都不改变返回值结构；调用方需要根据 warning 决
 - `page.render` 的 `RenderTask.cancel()` 取消本次渲染；同一画布队列中的后续任务继续执行。
 - `document.close()` 会中止所有活动操作（包括共享加载、渲染、文本构建），然后清理缓存/监听器/容器；关闭后需要文档/页资源或异步调度的操作（`render`/`prepare`/`exportImage`/`getTextContent` 及文档查询）以 `OFD_CLOSED` 拒绝；`getSize`/`getViewport` 等纯几何计算和 `close()` 仍可用，事件总线可读取（不再派发）。
 - 取消/关闭与真正失败分开：`OFD_ABORTED`/`OFD_CLOSED` 不会被包装成渲染失败；调用方可用错误码区分。
+- 取消不产生资源 warning：准备阶段的图片/字体/模板/注释/签章加载在识别到取消或关闭时直接上抛，不降级为 `W_*` 提示。
+- 同一页同一渲染参数的请求在 UI 侧去重：进行中的任务不会因重复入队被 abort，避免快速滚动/布局抖动时同一页反复取消而无法完成。
 
 ### 9.4 内存策略
 
 - 打开时只保留容器、入口 XML 和页信息；页面内容/模板/字体/图片按需加载。
-- 页面模型受 `pageModels` 预算控制；`page.prepare` 的 bundle 独立保留到关闭，批量预取大量页时内存随页数增长。
-- 图片解码结果受 `maxImagePixels` 和 `imageBytes` 双重约束；导出画布的像素预算由调用方决策（引擎默认不限制）。
+- 页面模型、图片、prepare bundle 与文本统一受 `cache.pageWindow` 控制，批量预取大量页时内存随窗口页数增长。
+- 图片按显示尺寸降采样解码，内存随页面显示面积而非原图像素增长；`imageBytes` 为按页软预算，导出画布的像素预算由调用方决策（引擎默认不限制）。
 - 底纹 tile 和 group 使用渲染器内部临时画布，绘制结束/页面结束释放；tile 像素和数量有独立上限。
 - 显示列表只保存路径/绘制命令和图片句柄，不保存页面 XML；复合/底纹单元复用同一显示列表。
 - 字形轮廓缓存是进程级共享对象，条目数固定；字体面按文档/字体资源缓存，`document.close()` 后不再持有。
@@ -673,6 +741,8 @@ pnpm -C packages/ofdrw-viewer-engine test:audit
 | `DeltaX/DeltaY` 展开值上限 | 100,000 | 防止恶意 `g` 组耗尽内存 |
 | 字形轮廓缓存 | 20,000 条 | 固定上限，按条目淘汰 |
 | 页尺寸最终回退 | A4 210×297 mm | 全链失败时 warning 后使用 |
+| 页面资源窗口 | 5 页 | `cache.pageWindow`；页模型/图片/bundle/文本统一窗口，0 不限制 |
+| 图片缓存预算 | 256 MiB | `cache.imageBytes`；按页软裁剪 |
 
 ### 12.2 渲染顺序
 

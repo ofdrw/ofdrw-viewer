@@ -67,7 +67,12 @@ export interface ResourceLimits {
   maxXmlBytes: number;
   /** 单个字体大小上限，byte，默认 64 MiB。 */
   maxFontBytes: number;
-  /** 图片像素上限，默认 100,000,000。 */
+  /**
+   * 图片像素上限，像素；默认 `0`（不限制）。
+   *
+   * 引擎不再按原图像素拒绝解码：超大图按显示尺寸降采样后呈现，实际可解码
+   * 上限由浏览器/宿主解码器决定；设为正数时作为额外兜底。
+   */
   maxImagePixels: number;
   /**
    * Canvas 像素上限，默认 `0`（不限制）。
@@ -87,13 +92,20 @@ export interface CacheOptions {
   xmlBytes: number;
   /** 字体二进制缓存上限，byte，默认 64 MiB。 */
   fontBytes: number;
-  /** 解码图片缓存上限，byte，默认 64 MiB。 */
+  /** 解码图片文档级软预算，byte，默认 256 MiB；按页裁剪，0 表示不限制。 */
   imageBytes: number;
-  /** 字形轮廓缓存条目数，默认 20,000。 */
-  glyphCount: number;
-  /** 页面模型缓存页数，默认 8。 */
+  /**
+   * 页面资源窗口，页，默认 5。
+   *
+   * 统一控制页模型、图片、prepare bundle、文本 mm 的保留页数：窗口外整页释放。
+   * 0 表示不限制。
+   */
+  pageWindow: number;
+  /** @deprecated 使用 `pageWindow`；仅作为兼容别名参与窗口推导。 */
+  preparedPages?: number;
+  /** @deprecated 使用 `pageWindow`；仅作为兼容别名参与窗口推导。 */
   pageModels: number;
-  /** 文本层 mm 数据缓存页数，默认 4；t71 实现消费。 */
+  /** @deprecated 使用 `pageWindow`；仅作为兼容别名参与窗口推导。 */
   textPages?: number;
 }
 
@@ -109,7 +121,8 @@ export const DEFAULT_RESOURCE_LIMITS: Readonly<ResourceLimits> = Object.freeze({
   maxCompressionRatio: 200,
   maxXmlBytes: 32 * 1024 * 1024,
   maxFontBytes: 64 * 1024 * 1024,
-  maxImagePixels: 100_000_000,
+  // 不限制：超大图按显示尺寸降采样，实际上限由浏览器解码能力决定。
+  maxImagePixels: 0,
   // 不限制：画布预算由上层（阅读器、CLI）按各自策略决策，见 ResourceLimits 注释。
   maxCanvasPixels: 0,
   maxRecursionDepth: 16,
@@ -119,8 +132,9 @@ export const DEFAULT_RESOURCE_LIMITS: Readonly<ResourceLimits> = Object.freeze({
 export const DEFAULT_CACHE_OPTIONS: Readonly<CacheOptions> = Object.freeze({
   xmlBytes: 16 * 1024 * 1024,
   fontBytes: 64 * 1024 * 1024,
-  imageBytes: 64 * 1024 * 1024,
-  glyphCount: 20_000,
+  imageBytes: 256 * 1024 * 1024,
+  pageWindow: 5,
+  preparedPages: 5,
   pageModels: 8,
   textPages: 4,
 });

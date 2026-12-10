@@ -372,6 +372,14 @@ const activeViewers = new Set<OFDViewer>();
 const SCROLL_TOP_EPSILON = 1e-6;
 
 /**
+ * 预取页的预览渲染倍率上限。
+ *
+ * 屏幕外页首次渲染时先用该倍率快速铺内容，滚入视口后按实际倍率重绘：
+ * 快速滚动时不会因为等待高清解码而出现白屏。
+ */
+const PREVIEW_RENDER_SCALE = 1;
+
+/**
  * 单页/对开模式滚动吸附的等待时长，单位毫秒。
  *
  * 滚动事件连续触发时不断重置，直到用户停顿该时长后才吸附到整组，避免打断惯性滚动。
@@ -721,6 +729,8 @@ export class OFDViewer implements UIShellHost, CryptoServiceHost {
   private scrollFrame: number | null = null;
   private reflowFrame: number | null = null;
   private lastVisibleRange = { start: 0, end: -1 };
+  /** 每页进行中渲染的 key；用于避免同一参数重复入队并 abort 前一任务。 */
+  private readonly pendingRenderKeys = new Map<number, string>();
   /** 文字层分帧构建期间被推迟的缓存裁剪；构建结束时补执行一次。 */
   private trimDeferred = false;
   private scrollListenerBound = false;
@@ -915,6 +925,7 @@ export class OFDViewer implements UIShellHost, CryptoServiceHost {
         }) as unknown as Promise<EngineDocument>,
       ...(this.options.requestInit ? { requestInit: this.options.requestInit } : {}),
       ...(this.options.fonts ? { font: this.options.fonts } : {}),
+      cache: this.options.cache,
       onWarning: (warning) => this.reportWarning(warning),
       // 字体下载期间把全屏 loading 的主文案切换为「正在加载字体…」：
       // 字体读取发生在引擎打开之前，遮罩已由 `open()` 入口显示，这里只切换文案。
@@ -4022,16 +4033,30 @@ export class OFDViewer implements UIShellHost, CryptoServiceHost {
   private renderPage(index: number, force: boolean, priority = 0): void {
     const pageView = this.pageViews[index];
     if (!pageView || pageView.isDestroyed) return;
-    const renderScale = this.effectiveRenderScale();
+    const baseScale = this.effectiveRenderScale();
+    const offscreen = index < this.lastVisibleRange.start || index > this.lastVisibleRange.end;
+    // 屏幕外预取页首次渲染时降一档倍率，先铺低清内容；滚入视口后 key 变化，
+    // 再由正常倍率重绘。饱和（超长页受画布上限约束）时两档结果相同，不降。
+    const previewScale = Math.min(baseScale, PREVIEW_RENDER_SCALE);
+    const renderScale =
+      offscreen &&
+      pageView.renderedKey === null &&
+      previewScale < baseScale &&
+      this.renderedScaleFor(index, previewScale) < this.renderedScaleFor(index, baseScale)
+        ? previewScale
+        : baseScale;
     // 用“实际渲染倍率”而不是显示倍率做键：超长页面被上限压住后，真实密度不再随
     // 显示倍率变化，用显示倍率做键会让每次放大都判定命中缓存而永远不重绘。
     const renderedScale = this.renderedScaleFor(index, renderScale);
     const key = this.renderKey(renderedScale, index);
     if (!force && pageView.renderedKey === key) return;
+    // 同一渲染参数的请求已在队列/绘制中：重复 enqueue 会 abort 前一个任务；
+    // 快速滚动或布局抖动时会把同一页反复取消，导致第一页始终渲染不完。
+    if (!force && this.pendingRenderKeys.get(index) === key) return;
     // 屏幕外预渲染页不跟随缩小降低渲染 DPI：直接复用已画好的 canvas，
     // 避免一次缩小触发所有缓存页以低质量重绘。
-    const offscreen = index < this.lastVisibleRange.start || index > this.lastVisibleRange.end;
     if (!force && offscreen && pageView.renderedScale > renderedScale) return;
+    this.pendingRenderKeys.set(index, key);
     const generation = pageView.beginRender(key, renderScale);
     this.queue.enqueue({
       key: `page:${index}`,
@@ -4092,8 +4117,10 @@ export class OFDViewer implements UIShellHost, CryptoServiceHost {
           scale: this.state.view.scale,
           rotation: this.state.view.rotation,
         });
+        this.clearPendingRenderKey(index, key);
       },
       onError: (error) => {
+        this.clearPendingRenderKey(index, key);
         if (isAbort(error)) {
           pageView.cancelRender(generation);
           return;
@@ -4104,8 +4131,21 @@ export class OFDViewer implements UIShellHost, CryptoServiceHost {
         // 可见页渲染失败时错误卡已覆盖该页，全屏 loading 不能再压在上面。
         if (this.isVisiblePage(index)) this.finishDocumentLoading();
       },
-      onCancel: () => pageView.cancelRender(generation),
+      onCancel: () => {
+        this.clearPendingRenderKey(index, key);
+        pageView.cancelRender(generation);
+      },
     });
+  }
+
+  /**
+   * 清除进行中渲染的 key。
+   *
+   * @param index 页索引。
+   * @param key 渲染 key。
+   */
+  private clearPendingRenderKey(index: number, key: string): void {
+    if (this.pendingRenderKeys.get(index) === key) this.pendingRenderKeys.delete(index);
   }
 
   /**
