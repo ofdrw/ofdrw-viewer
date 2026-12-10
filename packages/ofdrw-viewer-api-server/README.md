@@ -18,8 +18,8 @@
 从 [Releases](https://github.com/ofdrw/ofdrw-viewer/releases) 下载对应平台的压缩包并解压（以 Linux x64 为例）：
 
 ```bash
-tar -xzf ofdrw-viewer-api-server-0.3.1-linux-x64-gnu.tar.gz
-cd ofdrw-viewer-api-server-0.3.1-linux-x64-gnu
+tar -xzf ofdrw-viewer-api-server-0.3.2-linux-x64-gnu.tar.gz
+cd ofdrw-viewer-api-server-0.3.2-linux-x64-gnu
 ```
 
 macOS / Linux 首次运行如提示无执行权限，执行 `chmod +x ofdrw-api-server`。目前提供 linux-x64-gnu、linux-arm64-gnu、darwin-x64、darwin-arm64、win32-x64 五个平台产物。

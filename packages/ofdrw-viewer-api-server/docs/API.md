@@ -84,9 +84,9 @@ format=png
 
 ```json
 {
-  "cli": "0.3.1",
-  "engine": "0.3.1",
-  "crypto": "0.3.1",
+  "cli": "0.3.2",
+  "engine": "0.3.2",
+  "crypto": "0.3.2",
   "node": "v22.14.0",
   "platform": "linux-x64",
   "apiVersion": "1",
